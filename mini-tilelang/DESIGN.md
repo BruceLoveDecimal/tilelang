@@ -89,7 +89,7 @@ CUDA 路径共约 84 次 pass 调用（~46 个 TileLang 自有 + ~18 个 stock T
 - `AllowTcgen5Mma` 要求 `TargetIsSm100` → sm_120 也拿不到 tcgen05；
 - 因此 `SelectInst`（`:337`）级联在 sm_120 上 bf16 的落点就是 `kCudaMMA`。
 
-**结论**：在 RTX Pro 6000 上，TileLang 自己和 mini 走的是同一条 mma.sync 路径，不存在结构性性能差距；sm_89 同理。唯一有天花板差距的是 H20，且仅限 compute-bound 的 GEMM/prefill——这是 SPEC §1.1 给 H20 单独设 75% 门槛的依据。
+**结论**：在 sm_120 卡上（RTX 5090 / RTX Pro 6000，同 GB202 同 CC），TileLang 自己和 mini 走的是同一条 mma.sync 路径，不存在结构性性能差距；sm_89 同理。唯一有天花板差距的是 H20，且仅限 compute-bound 的 GEMM/prefill——这是 SPEC §1.1 给 H20 单独设 75% 门槛的依据。
 
 另一个门控事实改变了 M4 的优先级：`have_tma` / `have_mbarrier` 门控为 `major >= 9`，**sm_120 有 TMA**。所以 TMA 是 sm_90 + sm_120 双收，wgmma 只惠及 H20 —— M4 顺序因此定为 TMA → wgmma → WS。
 
