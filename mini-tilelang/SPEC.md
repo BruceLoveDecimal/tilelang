@@ -8,6 +8,7 @@
 | 目标架构 | sm_89（Ada）· sm_90（Hopper / **H20**）· sm_120（Blackwell / **RTX Pro 6000**） |
 | 勘察基线 | tile-ai/tilelang `main@9c94f776`（文中行数与架构门控结论均为该基线实测） |
 | 设计文档 | [DESIGN.md](DESIGN.md)——本 SPEC 各项取舍的勘察证据与推导（样式化页面：https://claude.ai/code/artifact/19a3eeb9-b57f-435e-a14c-5552d922affd） |
+| 交接文档 | [HANDOFF.md](HANDOFF.md)——当前进度、环境阻塞、下一步动作 |
 
 ---
 
