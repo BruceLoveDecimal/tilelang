@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| 版本 | v0.1（草案） |
+| 版本 | v0.2（草案；变更见 §14） |
 | 状态 | 待评审 → 冻结后作为 M0–M3 的验收依据 |
 | 日期 | 2026-08-17 |
 | 目标架构 | sm_89（Ada）· sm_90（Hopper / **H20**）· sm_120（Blackwell / **RTX Pro 6000**） |
@@ -96,9 +96,17 @@ Mini-TileLang 是一个**约 1 万行**的 tile-level GPU kernel DSL 与编译�
 
 | 目标 | CC | 代表卡 | 显存 / 带宽（标称量级） | 定位 |
 |---|---|---|---|---|
-| **sm_89** | 8.9 | RTX 4090 / RTX 6000 Ada | 24–48 GB GDDR6X, ~1.0 TB/s | 开发与 CI 主力 |
-| **sm_90** | 9.0 | **H20** | 96 GB HBM3, ~4.0 TB/s | 数据中心 serving 主力 |
-| **sm_120** | 12.0 | **RTX Pro 6000 Blackwell**（GB202） | 96 GB GDDR7, ~1.8 TB/s | 工作站 serving |
+| **sm_89** | 8.9 | RTX 4090 | 24 GB GDDR6X, ~1.0 TB/s | 兼容目标 + CI 副卡 |
+| **sm_90** | 9.0 | **H20** | 96 GB HBM3, ~4.0 TB/s | 数据中心 serving 主力（仅在里程碑门可用） |
+| **sm_120** | 12.0 | **RTX Pro 6000 Blackwell**（GB202；GeForce 5090 同芯片同 CC，为替补开发卡） | 96 GB GDDR7, ~1.8 TB/s | **主力开发卡** + 工作站 serving |
+
+**主力开发卡决策（已决，v0.2）：RTX Pro 6000。** 依据：
+
+1. **开发卡 = serving 目标**。日常性能调优直接发生在最终交付的卡上，消除「开发卡上调好、目标卡上另一回事」的整轮返工；其调优 config 表本身就是 M3 交付物的一部分。
+2. **最新架构的意外要在日常暴露，不要在里程碑门暴露**。sm_120 是三个目标里工具链行为最可能有惊喜的一个，让它承担日常开发等于把风险前置。可移植性不靠「在最老的卡上开发」保证，靠 §6 的模板架构无关性约束 + 每次提交的三 arch 编译检查保证。
+3. **96 GB 显存**让 M3 端到端与后续更大模型/大 batch KV 实验无需腾挪。
+
+角色分配：**5090** 是同芯片（GB202）同 CC 的替补——Pro 6000 被占用时无缝顶替日常开发（同一张架构能力表；调优选择按具体 GPU 型号落盘，换 SKU 只需重跑一次首调用实测）。**4090** 降级为 sm_89 兼容验证 + CI 副卡。**H20** 无本地开发卡，其验证集中在里程碑门（§10），预约窗口是 M3 的前置条件。
 
 **共同指令子集（v0.1 唯一使用的路径）**——全部为 sm_80 引入、在 sm_90/sm_120 上原生可用：
 
@@ -313,7 +321,7 @@ Buffer(name, shape, dtype, scope, layout=None, strides=None)
 - 加载/调用：`cuda-python` 驱动 API（`cuModuleLoadData` / `cuLaunchKernel`）。参数 ABI：`void*` 指针（`tensor.data_ptr()`）+ `int32` 标量，按 `prim_func` 参数序打包。stream 取 `torch.cuda.current_stream()`。
 - 输入校验：dtype/contiguous/device 不符时**显式报错**（不隐式转换）。
 - 输出：`out_idx` 指定的参数由 runtime `torch.empty` 预分配（shape 由编译期常量与运行时标量求值）。
-- 缓存：内存 dict + 磁盘（`~/.cache/mini-tilelang/`），键 = `(kernel名, config元组, dtype, arch, 模板库版本hash)`。arch 已在键内，三块卡的产物天然隔离。
+- 缓存：内存 dict + 磁盘（`~/.cache/mini-tilelang/`），键 = `(kernel名, config元组, dtype, arch, 模板库版本hash)`。arch 已在键内，三块卡的产物天然隔离。**调优选择**（哪个 config 最优）另按 `(arch, GPU 型号)` 落盘——同 arch 不同 SKU（如 5090 与 RTX Pro 6000，SM 数与 L2 不同）不共享选择，只共享编译产物。
 - 调优协议：`@mtl.jit(configs=...)` 携带手写 config 表，**按架构分表**：
   ```python
   configs = {
@@ -374,19 +382,102 @@ torch 负责：embedding 查表、最终 softmax、采样（greedy/top-p）。
 
 ---
 
-## 10. 里程碑与验收门（1 人全职粗估）
+## 10. 里程碑与验收（normative）
 
-| 阶段 | 周期 | 交付 | 验收门（不过不进下一阶段） |
-|---|---|---|---|
-| **M0 直通闭环** | 1–2 周 | 模板库 + codegen + JIT + `arch.py`；layout/流水**硬编码**的手构 IR GEMM | 主力卡 GEMM ≥ 80% cuBLAS；**三个 arch 标志各编译通过**（模板架构无关性的首次验证） |
-| **M1 编译器成型** | 2–3 周 | 15 原语 + 8 pass 全通；按架构分表调优；`use_swizzle` | 主力卡 DSL 版 GEMM ≥ 90% cuBLAS；G4 的 GEMM 示例通过；**三卡数值一致** |
-| **M2 Attention** | 2–3 周 | reduce/online-softmax 路径；K2 + K3 | 主力卡 prefill ≥ 85% flash-attn；decode 正确 + ≥ 80% FlashInfer；**三卡数值一致** |
-| **M3 端到端** | 1–2 周 | K4–K7 + 阶段 A + 阶段 B；三卡 config 表定稿 | §9.4 全过；**三卡各出一份 tokens/s 报告**，且 §1.1 G1 分架构门槛全部达成 |
-| **M4 可选** | — | 按 §2.3 次序：TMA（sm_90+sm_120）→ wgmma（sm_90）→ WS；正交项：W4A16、sm_120 块缩放 MMA、paged KV、persistent | 按需；wgmma 的验收是把 H20 的 GEMM/prefill 门槛从 75% 提到 90%/85% |
+### 10.0 验收框架（适用于所有里程碑）
+
+每个里程碑是**一块独立可验收的交付物**：有自己的演示物、一键验收脚本、机器可读的验收报告。验收全项通过才进入下一阶段，无例外通道。
+
+**判定规则**
+
+- 每个里程碑的验收清单由若干**核对项**组成，每项有二值判定（pass/fail）与测量方法。**全项 pass = 里程碑通过**。
+- 任何 fail 只有两条路：(a) 修复后重跑整个验收脚本（不允许只重跑失败项——修复可能破坏其他项）；(b) 书面修订本 SPEC 降低该门槛，修订须给出理由并记入 §14 变更记录。**不存在口头豁免与「先过去以后补」。**
+- 验收报告（JSON + Markdown）由 `python -m mtl.accept --milestone MX` 一键生成，归档到仓库 `reports/` 目录（含日期、GPU 型号、driver/CUDA/torch/基线库版本、GPU 时钟快照）。报告入库是验收动作的一部分——没有报告 = 没有验收。
+
+**性能测量协议（所有性能核对项统一）**
+
+- CUDA events 计时；20 次 warmup 后取 100 次的中位数（报告同时记录 P50/P90）；mini 与基线在同一进程、同一 stream、同一输入张量上背靠背测量。
+- 报告记录 `nvidia-smi` 时钟/温度快照与是否锁频；不强制锁频，但同一报告内 mini 与基线必须处于同一时钟条件（背靠背测量即保证）。
+- **基线锁定**：torch（cuBLAS 入口 `torch.matmul`）、flash-attn、FlashInfer、vLLM 的版本在 M0 时 pin 进 `bench/requirements.lock`，全程不升级（升级 = SPEC 修订）。某基线官方不支持某卡时，以 torch SDPA（flash 后端）为替补基线并在报告中注明。
+
+**数值判定协议（所有正确性核对项统一）**
+
+- 参考实现一律 torch fp32；容差按 §9.4。GEMM 类另加：与 torch 同 dtype 结果 `assert_close(rtol=1e-2, atol=1e-2)`。
+- **确定性**：同输入连跑 5 次，输出必须逐位相同（全部 kernel 无 atomics，此项理应免费成立；它抓的是未初始化内存与竞态）。
+- **Sanitizer**：`compute-sanitizer --tool memcheck` 与 `--tool racecheck` 对验收集合的代表 kernel 全绿，作为独立核对项。
+
+**多架构工作方式**
+
+- 日常开发只在主力卡（RTX Pro 6000，§2.2）上进行。**每次提交**必跑的多架构检查只有一项：三个 arch 标志（sm_89/90/120）各编译一遍（纯 CPU 侧，秒级），守住模板架构无关性。
+- 里程碑门的跨卡要求逐级加码：M0–M1 主力卡 + 三 arch 编译；M2 加 4090（sm_89 实卡数值一致性）；M3 三卡全查（H20 预约窗口是 M3 的**前置条件**，未拿到卡则 M3 未通过）。
+
+### 10.1 M0「直通闭环」——证明执行层天花板存在（1–2 周）
 
 排序依据：执行层是性能天花板所在。M0 用硬编码 IR 先验证天花板，之后编译器的每一步都在逼近一个已知可达的数字，避免「编译器写完才发现模板不行」的返工。
 
-**多架构工作方式**：日常开发只在一块「主力卡」上进行（CI 可得者为准，见 §13.3）。三卡验证在里程碑门做，而非每次提交——因为架构差异只在 §2.2 的三处隔离面，日常改动不会引入分歧。**唯一必须每次提交都跑的多架构检查是编译**（三个 arch 标志各编一遍，纯 CPU 侧，秒级），它守住的正是模板架构无关性这条最容易被无意破坏的不变量。
+- **交付物**：`mtl/templates/*.cuh` 五件套、`mtl/ir.py`、`mtl/codegen.py`、`mtl/jit.py`、`mtl/arch.py`；一个 layout/流水/绑定全部**硬编码**的手构 IR GEMM。
+- **演示物**：`python bench/m0_gemm.py` 打印 mini vs cuBLAS 的形状×性能表。
+- **明确不在范围**：DSL/parser、8 个 pass、非整除形状（尾块谓词属 M1 的 copy lowering）。
+
+| # | 核对项 | 判定 |
+|---|---|---|
+| M0-1 | 正确性：bf16 与 fp16 GEMM，方阵 {1024, 2048, 4096, 8192}³（整除形状） | 数值判定协议全过 |
+| M0-2 | 性能：4096³ bf16 于主力卡 | ≥ **80%** cuBLAS |
+| M0-3 | 三 arch 编译：全部模板 + 生成源码经 NVRTC 以 sm_89/90/120 各编译 | 零错误零警告（`-Werror` 等价） |
+| M0-4 | Sanitizer + 确定性（对 M0-1 集合） | 全绿 |
+| M0-5 | 缓存闭环：新进程重跑 M0-2 | 命中磁盘缓存，零重编译 |
+
+### 10.2 M1「编译器成型」——DSL 写的 GEMM 逼近手构天花板（2–3 周）
+
+- **交付物**：15 原语 + parser + 8 pass 全通；按 `(arch, GPU 型号)` 分表的调优器；`use_swizzle` 与 `annotate_layout` 逃生舱。
+- **演示物**：§3.1 的 matmul 示例原样运行；`python -m mtl.accept --milestone M1` 报告。
+
+| # | 核对项 | 判定 |
+|---|---|---|
+| M1-1 | G4 语料：基线 `example_gemm.py` 机械修改后编译运行 | 数值判定协议全过 |
+| M1-2 | 正确性网格：M/N/K ∈ {512, 1024, 2048, 4096} 全组合 × **非整除尾块**（各维 +1/+17/−1）× {fp16, bf16} × transpose_B ∈ {F, T} | 全过；越界读补 0 行为有专项测试 |
+| M1-3 | 单元测试：copy 各方向往返恒等（G→S→F→S→G）、fill/clear、Parallel 逐元素、编译期 if 消解 | 全过 |
+| M1-4 | Pass 不变量：§4 的 I1–I3 有断言测试；典型形状的 swizzle 选档有 golden 测试 | 全过 |
+| M1-5 | 性能（方阵）：主力卡 {2048³, 8192³} ≥ **85%** cuBLAS，**4096³ ≥ 90%** | 达标 |
+| M1-6 | 性能（模型真实形状）：Qwen2.5-1.5B 的 K1 实际调用形状（K/N 取自 qkv 2048×1536、o 1536×1536、gate_up 17920×1536、down 1536×8960、lm_head 151936×1536）。prefill 侧 M ∈ {2048, 8192} ≥ **80%** cuBLAS；decode 侧 M ∈ {1, 8, 16} ≥ **70%** cuBLAS（GEMV 形态，正式优化列 M4） | 达标 |
+| M1-7 | Bank conflict：4096³ GEMM 主循环的 shared 访问经 ncu 剖析 | conflict 占访问数 < 1%（swizzle 生效的直接证据） |
+| M1-8 | 编译错误质量：对 §3.2/§3.4 每条约束各有一个违例用例 | 报错并引用 SPEC 条目，零静默降级 |
+| M1-9 | 三 arch 编译 + Sanitizer + 确定性（对 M1-2 抽样与 num_stages ∈ {1,2,3,4} 各一） | 全绿 |
+
+### 10.3 M2「Attention」——online softmax 路径成立（2–3 周）
+
+- **交付物**：reduce/online-softmax 全路径；K2（FA-2 prefill）+ K3（split-KV decode）；`GemmWarpPolicy.FullRow`。
+- **演示物**：`python bench/m2_attn.py` 打印 prefill/decode vs 基线的形状×性能表。
+
+| # | 核对项 | 判定 |
+|---|---|---|
+| M2-1 | prefill 正确性：S ∈ {128, 512, 1024, 4096} × D ∈ {64, 128} × causal ∈ {T, F} × 头配比 ∈ {MHA, GQA 12:2} × B ∈ {1, 8}，vs torch fp32 参考 | §9.4 全过（含 S 非 block 整除的尾块用例） |
+| M2-2 | decode 正确性：`cache_seqlens` 随机（含边界 1 与 S_max）× num_split ∈ {1, 4, 16} | §9.4 全过 |
+| M2-3 | **split 自洽**：同输入下 num_split=1 与 num_split∈{4,16} 的输出 | `assert_close(rtol=5e-3, atol=5e-3)`——LSE combine 正确性的独立证据 |
+| M2-4 | prefill 性能：主力卡，S=4096, D=128, causal, Qwen 头配比 | ≥ **85%** 基线（flash-attn 2；不支持该卡则按协议以 SDPA-flash 替补并注明） |
+| M2-5 | decode 性能：主力卡，S_max ∈ {4k, 16k}, B ∈ {1, 8, 32} | ≥ **80%** FlashInfer |
+| M2-6 | **sm_89 实卡一致性**：M2-1/M2-2 抽样 + M1-2 抽样于 4090 复跑 | 数值全过（首次第二架构实卡验证） |
+| M2-7 | 三 arch 编译 + Sanitizer（racecheck 重点覆盖 pipeline×softmax 交叠）+ 确定性 | 全绿 |
+
+### 10.4 M3「端到端」——serving 交付（1–2 周 + H20 窗口）
+
+- **前置条件**：H20 预约到位（未拿到卡 = M3 不能通过）；三卡 config 表定稿。
+- **交付物**：K4–K7、阶段 A 注入、阶段 B engine、三卡验收报告。
+- **演示物**：`python serving/demo.py --model Qwen2.5-1.5B-Instruct` 交互式生成正确文本。
+
+| # | 核对项 | 判定 |
+|---|---|---|
+| M3-1 | K4–K7 逐 kernel 正确性（rmsnorm 含 fused residual；rope 含 KV append 位置正确性专项） | §9.4 全过 |
+| M3-2 | e2e 贪心一致性：固定 20 条 prompt（长度 16–2048，含中英文），每条生成 100 token，vs HF bf16 | 逐位置 top-1 一致率 ≥ **99.5%**；任何分歧须给出 logits 级定位，归因只能是 bf16 归约序（kernel bug 不豁免） |
+| M3-3 | 困惑度：wikitext-2 512 样本切片，vs HF bf16 | 相对偏差 ≤ **0.5%** |
+| M3-4 | G1 性能表：三卡各自达成 §1.1 分架构门槛（GEMM/prefill/decode 全行） | 达标（H20 行在 H20 实卡测量） |
+| M3-5 | e2e 吞吐：三卡各出报告，B ∈ {1, 8}，prefill 2048 + decode 256 | decode tokens/s ≥ **3×** HF eager（同卡）；≥ **60%** vLLM（同卡；vLLM 不支持该卡则记录并注明） |
+| M3-6 | 长跑稳定性：B=8 连续生成 30 分钟 | 无 OOM/无错误/吞吐漂移 < 5% |
+| M3-7 | 三 arch 编译 + Sanitizer + 确定性（全 kernel 集合） | 全绿 |
+
+### 10.5 M4「可选扩展」（无固定周期）
+
+按 §2.3 次序：TMA（sm_90+sm_120 双收）→ wgmma（仅 sm_90）→ WS；正交项：W4A16、sm_120 块缩放 MMA、paged KV、persistent。M4 每个子项立项时须先补一节 SPEC（含自己的验收清单），其中 wgmma 子项的验收即把 H20 的 GEMM/prefill 门槛从 75% 提到 90%/85%。
 
 ---
 
@@ -426,8 +517,10 @@ mini-tilelang/
   serving/
     inject_hf.py           # 阶段 A
     engine.py              # 阶段 B
-  tests/                   # 逐 kernel 对拍 + G4 兼容语料
-  bench/                   # cuBLAS / flash-attn / FlashInfer 基准脚本
+  tests/                   # 逐 kernel 对拍 + pass 不变量 + G4 兼容语料
+  bench/                   # cuBLAS / flash-attn / FlashInfer 基准脚本 + requirements.lock
+  accept/                  # 里程碑一键验收脚本（m0.py–m3.py）+ 测量/判定协议实现
+  reports/                 # 验收报告归档（JSON + MD，按日期与 GPU 命名）
 ```
 
 ---
@@ -436,6 +529,15 @@ mini-tilelang/
 
 1. `T.gemm` 的 `policy` 默认值：Square 还是 FullRow（FA2 示例用 FullRow）？→ 倾向默认 Square、attention kernel 显式传 FullRow，与基线示例一致。
 2. K1 的 silu-mul 做进 epilogue 还是独立 K6？→ M3 先独立（简单正确优先），epilogue 融合列为 M4 优化。
-3. **主力开发卡选哪块**（§10）？→ 建议 sm_89（4090，最易得且与 sm_120 的 smem 预算同档），H20 与 RTX Pro 6000 在里程碑门验证。若 H20 是最终 serving 目标且可长期占用，则以 H20 为主力更省一轮调优。**待确认三块卡的实际可得性与占用时段。**
-4. **H20 的 v0.1 GEMM 门槛 75% 是否可接受**，还是把 wgmma 从 M4 提前到 M2.5？→ 取决于 H20 上 serving 的实际 prefill/decode 配比：decode 主导则 75% 无关紧要，长 prompt prefill 主导则值得提前。**建议 M3 拿到真实 workload 剖析后再定，不预先决策。**
+3. ~~主力开发卡选哪块？~~ **已决（v0.2，见 §2.2）**：RTX Pro 6000 主力，5090 同架构替补，4090 降为 sm_89 兼容/CI 卡。
+4. **H20 的 v0.1 GEMM 门槛 75% 是否可接受**，还是把 wgmma 从 M4 提前到 M2.5？→ 取决于 H20 上 serving 的实际 prefill/decode 配比：decode 主导则 75% 无关紧要，长 prompt prefill 主导则值得提前。**M3 的 H20 验收报告（10.4 M3-4/M3-5）拿到真实数据后再定，不预先决策。**
 5. sm_120 的块缩放 MMA（MXFP4/NVFP4）是否纳入量化路线？→ 它是 RTX Pro 6000 独有的能力，但会引入架构分支，与「一条指令路径」冲突。若要做，须按 §6 约束走独立 header + codegen 择一 include。
+
+---
+
+## 14. 变更记录
+
+| 版本 | 日期 | 变更 |
+|---|---|---|
+| v0.1 | 2026-08-17 | 初稿：单架构（sm_80/89）设计 → 提交前扩展为三目标（sm_89/90/120），加入 §2.2 架构支持矩阵与 §2.3 H20 分析 |
+| v0.2 | 2026-08-17 | ① 主力开发卡裁决：RTX Pro 6000（§2.2），5090 为同架构替补，4090 降为 sm_89 兼容/CI 卡，§13.3 关闭。② §10 重写为强验收框架：统一测量/数值/Sanitizer 协议、无豁免判定规则、验收报告入库制；M0–M3 各自给出核对项清单（含模型真实形状性能门 M1-6、bank conflict 证据门 M1-7、split 自洽门 M2-3、e2e top-1 一致率与困惑度门 M3-2/3-3、长跑稳定性门 M3-6）；跨卡验证逐级加码（M2 起加 sm_89 实卡，M3 须 H20 实卡）。③ §7 调优选择按 (arch, GPU 型号) 落盘。④ §12 增加 accept/ 与 reports/ 目录 |
