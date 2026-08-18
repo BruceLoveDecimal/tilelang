@@ -1,0 +1,101 @@
+# Mini-TileLang 基线锁定（SPEC §10.0）
+#
+# 这些版本在 M0 钉死，全程不升级——升级等于 SPEC 修订，须记入 §15。
+# 同一份验收报告内 mini 与基线必须背靠背测量，故版本漂移会直接使历史
+# 性能数据失去可比性。
+#
+# vllm 装在独立 venv（/root/autodl-tmp/mtl-env/venv-vllm）：它固定 torch 2.13.0+cu130，
+# 与主环境的 torch 2.8.0+cu128 冲突；SPEC §14.2 也要求与 mini 的测量分进程分时段。
+# 2026-08-18 实测：vllm 0.27.1 在 RTX 5090 (sm_120) 上可导入并拿到设备。
+# 项需要真实 GPU，因开发机余额不足停机而未完成。详见文末「未完成项」。
+#
+# 生成环境快照见 reports/env_20260817_nogpu.md
+
+# ── 宿主与工具链 ───────────────────────────────────────────────────
+# 开发机     : AutoDL Pro 实例 pro-7869c9cb1eb3（北京 B2）
+# GPU        : RTX 5090（sm_120）——与 SPEC §2.2 指定的主力开发卡一致
+# OS         : Ubuntu 22.04.5 LTS / kernel 5.15.0-119-generic
+# 驱动       : 580.76.05（≥ r570，满足 SPEC §14.1 的 Blackwell 下限）
+# CUDA       : 13.0.88（nvcc）/ NVRTC 13.0 —— 满足 §14.1 的 ≥ 12.8
+# ncu        : 随 toolkit 提供（/usr/local/cuda/bin/ncu）
+# sanitizer  : 随 toolkit 提供（compute-sanitizer）
+# Python     : 3.12.3（venv 建自 /root/miniconda3）
+
+# ── 主环境（mini-tilelang 开发 + 逐 kernel 对拍）────────────────────
+# venv: /root/autodl-tmp/mtl-env/venv
+torch==2.8.0                    # +cu128 构建；内嵌 SASS sm_70/75/80/86/90/100/120，无 PTX
+cuda-python==13.3.1             # 驱动 API 绑定（SPEC §7 的 load/launch）
+cuda-bindings==13.3.1
+cuda-core==1.0.1
+cuda-pathfinder==1.6.0
+triton==3.4.0                   # torch 依赖，mini 本身不用
+numpy==2.5.2
+safetensors==0.8.0
+transformers==4.57.6            # 阶段 A kernel 注入 + e2e 对拍基准（SPEC §9.3）
+tokenizers==0.22.2
+huggingface-hub==0.36.2
+accelerate==1.14.0
+sentencepiece==0.2.2
+pytest==9.1.1
+tabulate==0.10.0
+
+# ── 性能基线 ───────────────────────────────────────────────────────
+# cuBLAS 基线走 torch.matmul，随 torch 一同锁定（nvidia-cublas-cu12==12.8.4.1）。
+flash-attn==2.8.3               # M2-4 prefill 基线；预编译 wheel
+                                # cu12torch2.8cxx11abiTRUE-cp312
+                                # 内嵌 SASS sm_80/90/100/120，无 PTX
+flashinfer-python==0.6.17       # M2-5 decode 基线；JIT 形态，运行期才编译
+
+# vLLM 单独一个 venv（/root/autodl-tmp/mtl-env/venv-vllm）：
+#   1. SPEC §14.2 要求它与 mini 的测量分进程、分时段跑（它默认按
+#      gpu_memory_utilization 预占显存）；
+#   2. 它钉住的依赖与主环境冲突——vllm 0.27.1 要 torch 2.13.0 + cu13 全套，
+#      且把 flashinfer 钉在 0.6.16.post3。装进主环境会顶掉 torch 2.8.0。
+# vllm 装在独立 venv（/root/autodl-tmp/mtl-env/venv-vllm）：它固定 torch 2.13.0+cu130，
+# 与主环境的 torch 2.8.0+cu128 冲突；SPEC §14.2 也要求与 mini 的测量分进程分时段。
+# 2026-08-18 实测：vllm 0.27.1 在 RTX 5090 (sm_120) 上可导入并拿到设备。
+
+# ── torch 2.8.0 的 CUDA 运行时依赖（随 wheel 绑定，列此以固定 cuBLAS 版本）──
+nvidia-cublas-cu12==12.8.4.1
+nvidia-cuda-runtime-cu12==12.8.90
+nvidia-cuda-nvrtc-cu12==12.8.93
+nvidia-cuda-cupti-cu12==12.8.90
+nvidia-cudnn-cu12==9.10.2.21
+nvidia-cufft-cu12==11.3.3.83
+nvidia-curand-cu12==10.3.9.90
+nvidia-cusolver-cu12==11.7.3.90
+nvidia-cusparse-cu12==12.5.8.93
+nvidia-cusparselt-cu12==0.7.1
+nvidia-nccl-cu12==2.27.3
+nvidia-nvjitlink-cu12==12.8.93
+nvidia-nvtx-cu12==12.8.90
+nvidia-cufile-cu12==1.13.1.3
+
+# ── 模型 ───────────────────────────────────────────────────────────
+# Qwen2.5-1.5B-Instruct，bf16，经 hf-mirror.com 下载
+# 路径      : /root/autodl-tmp/models/Qwen2.5-1.5B-Instruct
+# 权重      : model.safetensors 3,087,467,144 B（338 张量，全 BF16）
+# 完整性    : safetensors 头部声明的数据尾偏移与文件大小逐字节吻合
+# 结构      : hidden 1536 / 28 层 / 12 Q 头 / 2 KV 头（GQA 12:2，head_dim 128）
+#             intermediate 8960 / vocab 151936 / rms_eps 1e-6 / rope_theta 1e6
+#             tie_word_embeddings = True
+# 与 SPEC 的一致性：上述形状与 §10.2 M1-6 列出的调用形状（gate_up 17920×1536、
+#   down 1536×8960、lm_head 151936×1536）及 §10.3 M2-1 的「GQA 12:2」吻合。
+
+# ── 基线库在 sm_120 上的实测状态（2026-08-18，RTX 5090 实卡）─────────
+# cuBLAS      12.8.4.1（随 torch）  ✅ torch.matmul 为入口，M0/M1 全程作对照
+# flash-attn  2.8.3                 ✅ 实跑 flash_attn_func 通过，非仅「编过」
+# FlashInfer  0.6.17                ✅ single_decode_with_kv_cache 实跑通过
+#                                      （JIT 形态，运行期才编译，故必须实跑确认）
+# vLLM        0.27.1                ✅ 独立 venv（/root/autodl-tmp/mtl-env/venv-vllm）
+#   vLLM 固定 torch 2.13.0+cu130，与主环境的 2.8.0+cu128 冲突，故分装；
+#   SPEC §14.2 也要求与 mini 的测量分进程、分时段（它默认预占 90% 显存）。
+#
+# 结论：SPEC §10.0 允许的「以 torch SDPA-flash 替补」条款**无需启用**，
+#       M2-4 / M2-5 / M3-5 的基线可按 SPEC 原文使用。
+#
+# ── 已知的环境侧未达标项 ────────────────────────────────────────────
+# ncu 性能计数器：本机（AutoDL 容器）实测 ERR_NVGPUCTRPERM。该限制由**宿主机**的
+#   内核模块参数 NVreg_RestrictProfilingToAdminUsers 控制，容器内即便是 root 也无法
+#   修改。这直接导致 M1-7（bank conflict < 1%）无法测量——不是没达标，是测不了。
+#   处置见 HANDOFF §7。

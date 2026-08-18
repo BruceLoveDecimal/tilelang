@@ -1,0 +1,569 @@
+{
+ "milestone": "M1",
+ "env": {
+  "date": "2026-08-18 03:56:04",
+  "host": "autodl-pro-7869c9cb1eb3",
+  "os": "Linux-5.15.0-119-generic-x86_64-with-glibc2.35",
+  "python": "3.12.3",
+  "torch": "2.8.0+cu128",
+  "cuda_runtime": "12.8",
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "compute_capability": "sm_120",
+  "torch_arch_list": [
+   "sm_70",
+   "sm_75",
+   "sm_80",
+   "sm_86",
+   "sm_90",
+   "sm_100",
+   "sm_120"
+  ],
+  "driver": "580.76.05",
+  "clocks": "2902 MHz, 13801 MHz, 39, 105.54 W, 0x0000000000000000, Enabled",
+  "locked_clocks": "[N/A]",
+  "nvcc": [
+   "Build cuda_13.0.r13.0/compiler.36424714_0"
+  ],
+  "pkg_flash_attn": "2.8.3",
+  "pkg_flashinfer": "0.6.17",
+  "pkg_vllm": null,
+  "pkg_transformers": "4.57.6",
+  "pkg_cuda": "?"
+ },
+ "elapsed_s": 527.7,
+ "all_passed": false,
+ "checks": [
+  {
+   "id": "M1-1",
+   "title": "G4 语料：基线 example_gemm.py 机械修改后编译运行",
+   "passed": true,
+   "detail": "cos=1.000000 max_abs=1.5635e-03 rel=3.4306e-04 OK",
+   "data": {}
+  },
+  {
+   "id": "M1-2",
+   "title": "正确性网格：M/N/K∈{512..4096} × 尾块{+0,+1,+17,-1} × {fp16,bf16} × transpose_B",
+   "passed": true,
+   "detail": "1024/1024 通过；最差 cos=0.999998",
+   "data": {}
+  },
+  {
+   "id": "M1-2.oob",
+   "title": "越界读补 0 专项（K=65, block_K=64 的尾块）",
+   "passed": true,
+   "detail": "cos=0.999999 max_abs=7.8106e-03 rel=1.8633e-03 OK",
+   "data": {}
+  },
+  {
+   "id": "M1-3",
+   "title": "单元测试：copy 往返 / fill-clear / Parallel / 编译期 if",
+   "passed": true,
+   "detail": "copy 往返 G→S→F→S→G 恒等=✅; fill/clear=✅; Parallel 逐元素=✅; 编译期 if 消解（两个变体各自正确）=✅",
+   "data": {}
+  },
+  {
+   "id": "M1-4",
+   "title": "Pass 不变量 I1–I3 + swizzle 选档 golden",
+   "passed": true,
+   "detail": "I1(lower 前 TileOp 数=5)=✅; I2(alloc shape 全常量)=✅; I1'(lower 后无 TileOp)=✅; I3(无 parallel/pipelined=True, smem 偏移已定=True); swizzle golden=✅",
+   "data": {}
+  },
+  {
+   "id": "M1-5",
+   "title": "性能（方阵）：2048³/8192³ ≥ 85%，4096³ ≥ 90% cuBLAS",
+   "passed": true,
+   "detail": "2048³=90.7%; 4096³=101.8%; 8192³=90.0%",
+   "data": {}
+  },
+  {
+   "id": "M1-6",
+   "title": "性能（模型真实形状）：prefill ≥80%，decode ≥70% cuBLAS",
+   "passed": false,
+   "detail": "15/25 达标；未达：qkv M=1: 64.9%, qkv M=8: 61.1%, qkv M=16: 61.3%, o M=1: 59.4%, o M=8: 61.3%, o M=16: 59.4%",
+   "data": {}
+  },
+  {
+   "id": "M1-7",
+   "title": "Bank conflict < 1%（swizzle 生效的直接证据）",
+   "passed": false,
+   "detail": "ncu 无权访问性能计数器。GeForce 卡默认限制非 admin 访问，需设内核模块参数 NVreg_RestrictProfilingToAdminUsers=0 并重启，或以 root 运行（SPEC §14.3）。",
+   "data": {}
+  },
+  {
+   "id": "M1-8",
+   "title": "编译错误质量：每条约束各一个违例用例，报错并引用 SPEC",
+   "passed": true,
+   "detail": "7/7",
+   "data": {}
+  },
+  {
+   "id": "M1-9.arch",
+   "title": "三 arch 编译 × num_stages∈{1,2,3,4}",
+   "passed": true,
+   "detail": "12 次编译",
+   "data": {}
+  },
+  {
+   "id": "M1-9.det",
+   "title": "确定性：同输入连跑 5 次逐位相同",
+   "passed": true,
+   "detail": "",
+   "data": {}
+  },
+  {
+   "id": "M1-9.memcheck",
+   "title": "compute-sanitizer --tool memcheck",
+   "passed": true,
+   "detail": "========= COMPUTE-SANITIZER m1 workload ok ========= ERROR SUMMARY: 0 errors ",
+   "data": {}
+  },
+  {
+   "id": "M1-9.racecheck",
+   "title": "compute-sanitizer --tool racecheck",
+   "passed": true,
+   "detail": "========= COMPUTE-SANITIZER m1 workload ok ========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings) ",
+   "data": {}
+  }
+ ],
+ "tables": [
+  {
+   "title": "M1-5 方阵性能",
+   "header": [
+    "shape",
+    "mini P50(ms)",
+    "mini P90",
+    "cuBLAS P50(ms)",
+    "mini TFLOPS",
+    "cuBLAS TFLOPS",
+    "比值",
+    "门槛",
+    "判定"
+   ],
+   "rows": [
+    [
+     "2048³",
+     "0.1103",
+     "0.1119",
+     "0.1000",
+     "155.8",
+     "171.8",
+     "90.7%",
+     "≥85%",
+     "✅"
+    ],
+    [
+     "4096³",
+     "0.7405",
+     "0.7430",
+     "0.7538",
+     "185.6",
+     "182.3",
+     "101.8%",
+     "≥90%",
+     "✅"
+    ],
+    [
+     "8192³",
+     "5.3301",
+     "5.3476",
+     "4.7996",
+     "206.3",
+     "229.1",
+     "90.0%",
+     "≥85%",
+     "✅"
+    ]
+   ]
+  },
+  {
+   "title": "M1-6 Qwen2.5-1.5B 形状",
+   "header": [
+    "层",
+    "MxNxK",
+    "mini P50(ms)",
+    "cuBLAS P50(ms)",
+    "比值",
+    "门槛",
+    "判定"
+   ],
+   "rows": [
+    [
+     "qkv",
+     "2048x2048x1536",
+     "0.0788",
+     "0.0767",
+     "97.4%",
+     "≥80%",
+     "✅ dense {'block_M': 128, 'block_N': "
+    ],
+    [
+     "qkv",
+     "8192x2048x1536",
+     "0.2608",
+     "0.2947",
+     "113.0%",
+     "≥80%",
+     "✅ dense {'block_M': 128, 'block_N': "
+    ],
+    [
+     "qkv",
+     "1x2048x1536",
+     "0.0270",
+     "0.0175",
+     "64.9%",
+     "≥70%",
+     "❌ dense {'block_M': 16, 'block_N': 3"
+    ],
+    [
+     "qkv",
+     "8x2048x1536",
+     "0.0272",
+     "0.0166",
+     "61.1%",
+     "≥70%",
+     "❌ dense {'block_M': 16, 'block_N': 6"
+    ],
+    [
+     "qkv",
+     "16x2048x1536",
+     "0.0269",
+     "0.0165",
+     "61.3%",
+     "≥70%",
+     "❌ dense {'block_M': 16, 'block_N': 3"
+    ],
+    [
+     "o",
+     "2048x1536x1536",
+     "0.0693",
+     "0.0762",
+     "110.0%",
+     "≥80%",
+     "✅ dense {'block_M': 64, 'block_N': 1"
+    ],
+    [
+     "o",
+     "8192x1536x1536",
+     "0.1908",
+     "0.2218",
+     "116.3%",
+     "≥80%",
+     "✅ dense {'block_M': 128, 'block_N': "
+    ],
+    [
+     "o",
+     "1x1536x1536",
+     "0.0278",
+     "0.0165",
+     "59.4%",
+     "≥70%",
+     "❌ dense {'block_M': 16, 'block_N': 6"
+    ],
+    [
+     "o",
+     "8x1536x1536",
+     "0.0270",
+     "0.0165",
+     "61.3%",
+     "≥70%",
+     "❌ dense {'block_M': 16, 'block_N': 3"
+    ],
+    [
+     "o",
+     "16x1536x1536",
+     "0.0278",
+     "0.0165",
+     "59.4%",
+     "≥70%",
+     "❌ dense {'block_M': 16, 'block_N': 3"
+    ],
+    [
+     "gate_up",
+     "2048x17920x1536",
+     "0.5193",
+     "0.5157",
+     "99.3%",
+     "≥80%",
+     "✅ dense {'block_M': 128, 'block_N': "
+    ],
+    [
+     "gate_up",
+     "8192x17920x1536",
+     "1.9452",
+     "1.9657",
+     "101.1%",
+     "≥80%",
+     "✅ dense {'block_M': 128, 'block_N': "
+    ],
+    [
+     "gate_up",
+     "1x17920x1536",
+     "0.0315",
+     "0.0414",
+     "131.4%",
+     "≥70%",
+     "✅ dense {'block_M': 32, 'block_N': 1"
+    ],
+    [
+     "gate_up",
+     "8x17920x1536",
+     "0.0309",
+     "0.0215",
+     "69.7%",
+     "≥70%",
+     "❌ dense {'block_M': 64, 'block_N': 1"
+    ],
+    [
+     "gate_up",
+     "16x17920x1536",
+     "0.0317",
+     "0.0215",
+     "67.9%",
+     "≥70%",
+     "❌ dense {'block_M': 16, 'block_N': 3"
+    ],
+    [
+     "down",
+     "2048x1536x8960",
+     "0.3731",
+     "0.4146",
+     "111.1%",
+     "≥80%",
+     "✅ dense {'block_M': 64, 'block_N': 1"
+    ],
+    [
+     "down",
+     "8192x1536x8960",
+     "1.1313",
+     "1.0376",
+     "91.7%",
+     "≥80%",
+     "✅ dense {'block_M': 128, 'block_N': "
+    ],
+    [
+     "down",
+     "1x1536x8960",
+     "0.0386",
+     "0.0278",
+     "72.1%",
+     "≥70%",
+     "✅ dense {'block_M': 16, 'block_N': 3"
+    ],
+    [
+     "down",
+     "8x1536x8960",
+     "0.0396",
+     "0.0195",
+     "49.2%",
+     "≥70%",
+     "❌ dense {'block_M': 16, 'block_N': 6"
+    ],
+    [
+     "down",
+     "16x1536x8960",
+     "0.0396",
+     "0.0196",
+     "49.4%",
+     "≥70%",
+     "❌ dense {'block_M': 16, 'block_N': 6"
+    ],
+    [
+     "lm_head",
+     "2048x151936x1536",
+     "4.6863",
+     "4.0936",
+     "87.4%",
+     "≥80%",
+     "✅ dense {'block_M': 256, 'block_N': "
+    ],
+    [
+     "lm_head",
+     "8192x151936x1536",
+     "19.1927",
+     "16.3971",
+     "85.4%",
+     "≥80%",
+     "✅ dense {'block_M': 256, 'block_N': "
+    ],
+    [
+     "lm_head",
+     "1x151936x1536",
+     "0.2833",
+     "0.2925",
+     "103.3%",
+     "≥70%",
+     "✅ dense {'block_M': 16, 'block_N': 6"
+    ],
+    [
+     "lm_head",
+     "8x151936x1536",
+     "0.2868",
+     "0.2904",
+     "101.3%",
+     "≥70%",
+     "✅ dense {'block_M': 16, 'block_N': 2"
+    ],
+    [
+     "lm_head",
+     "16x151936x1536",
+     "0.2896",
+     "0.2925",
+     "101.0%",
+     "≥70%",
+     "✅ dense {'block_M': 16, 'block_N': 1"
+    ]
+   ]
+  },
+  {
+   "title": "M1-7 补充证据：swizzle vs 强制线性布局（**不构成 M1-7 通过**）",
+   "header": [
+    "shape",
+    "swizzle P50(ms)",
+    "线性 P50(ms)",
+    "加速比"
+   ],
+   "rows": [
+    [
+     "2048³",
+     "0.1105",
+     "0.1328",
+     "1.20×"
+    ],
+    [
+     "4096³",
+     "0.7436",
+     "0.8434",
+     "1.13×"
+    ]
+   ]
+  },
+  {
+   "title": "M1-8 违例用例",
+   "header": [
+    "约束",
+    "判定",
+    "报错首句"
+   ],
+   "rows": [
+    [
+     "threads 非 32 倍数（§3.2）",
+     "✅",
+     "[prim_func 第 3 行] T.Kernel 的 threads 必须是 32 的倍数且为编译期常量（实得 100）——SPEC §3.2"
+    ],
+    [
+     "num_stages 超出 [1,4]（§3.2）",
+     "✅",
+     "num_stages=7 超出 SPEC §3.2 规定的 [1, 4]"
+    ],
+    [
+     "gemm tile 不满足 m16n8k16 整除（§3.2）",
+     "✅",
+     "gemm tile (128,128,24) 不满足 mma m16n8k16 的整除约束（M%32==0, N%16==0, K%16==0）——SPEC §3.2"
+    ],
+    [
+     "Pipelined 循环体形态（§3.2）",
+     "✅",
+     "T.Pipelined 的循环体里，G→S 的 T.copy 必须全部位于计算之前（SPEC §3.2）；检测到计算之后仍有 G→S copy。"
+    ],
+    [
+     "不支持的 dtype（§3.4）",
+     "✅",
+     "dtype 'float64' 不在 SPEC §3.4 的支持集 ['bfloat16', 'bool', 'float16', 'float32', 'int32', 'uint32', 'uint8'] 内。"
+    ],
+    [
+     "运行时标量进 alloc shape（§3.4）",
+     "✅",
+     "[prim_func 第 5 行] alloc 的 shape 必须是编译期常量——SPEC §3.4 明确规定运行时标量不得出现在 alloc shape 与 tile 参数中（这是 layout / 流水 / 绑定决"
+    ],
+    [
+     "shared 预算超限（§5 Pass 6）",
+     "✅",
+     "kernel 'e' 需要 524288 字节 shared memory，超出目标架构上限 101376 字节（SPEC §5 Pass 6：排布总量超限须报错）。请减小 tile 尺寸或 num_stages。"
+    ]
+   ]
+  },
+  {
+   "title": "M1-9 三 arch 编译",
+   "header": [
+    "config",
+    "arch",
+    "cubin",
+    "判定"
+   ],
+   "rows": [
+    [
+     "num_stages=1",
+     "sm_89",
+     "20,576 B",
+     "✅"
+    ],
+    [
+     "num_stages=1",
+     "sm_90",
+     "21,184 B",
+     "✅"
+    ],
+    [
+     "num_stages=1",
+     "sm_120",
+     "33,008 B",
+     "✅"
+    ],
+    [
+     "num_stages=2",
+     "sm_89",
+     "20,832 B",
+     "✅"
+    ],
+    [
+     "num_stages=2",
+     "sm_90",
+     "21,568 B",
+     "✅"
+    ],
+    [
+     "num_stages=2",
+     "sm_120",
+     "18,640 B",
+     "✅"
+    ],
+    [
+     "num_stages=3",
+     "sm_89",
+     "21,344 B",
+     "✅"
+    ],
+    [
+     "num_stages=3",
+     "sm_90",
+     "21,952 B",
+     "✅"
+    ],
+    [
+     "num_stages=3",
+     "sm_120",
+     "20,704 B",
+     "✅"
+    ],
+    [
+     "num_stages=4",
+     "sm_89",
+     "21,472 B",
+     "✅"
+    ],
+    [
+     "num_stages=4",
+     "sm_90",
+     "22,080 B",
+     "✅"
+    ],
+    [
+     "num_stages=4",
+     "sm_120",
+     "20,112 B",
+     "✅"
+    ]
+   ]
+  }
+ ]
+}

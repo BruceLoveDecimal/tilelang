@@ -2,9 +2,9 @@
 
 | | |
 |---|---|
-| 版本 | v0.3（草案；变更见 §15） |
+| 版本 | v0.5（草案；变更见 §15） |
 | 状态 | 待评审 → 冻结后作为 M0–M3 的验收依据 |
-| 日期 | 2026-08-17 |
+| 日期 | 2026-08-18 |
 | 目标架构 | sm_89（Ada）· sm_90（Hopper / **H20**）· sm_120（Blackwell / **RTX Pro 6000**） |
 | 勘察基线 | tile-ai/tilelang `main@9c94f776`（文中行数与架构门控结论均为该基线实测） |
 | 设计文档 | [DESIGN.md](DESIGN.md)——本 SPEC 各项取舍的勘察证据与推导（样式化页面：https://claude.ai/code/artifact/19a3eeb9-b57f-435e-a14c-5552d922affd） |
@@ -318,14 +318,14 @@ Buffer(name, shape, dtype, scope, layout=None, strides=None)
 
 约束：
 
-- 仅允许 `#include <cuda_fp16.h> / <cuda_bf16.h> / <cstdint>`。**禁止** include CUTLASS/CuTe——用到的 mma atom 以自写 PTX 形式内置。
+- 仅允许 `#include <cuda_fp16.h> / <cuda_bf16.h>`。定宽整型**不得**经 `<cstdint>` 取得——NVRTC 不带 C++ 标准库头，实测三个 arch 一律 `catastrophic error: cannot open source file "cstdint"`；改在 `common.cuh` 内自定义别名（`typedef unsigned int uint32_t;` 等）。基线对此的处置是另备一份 `src/tl_templates/cuda/nvrtc_std.h` 垫片，mini 因用面极窄而选择直接自定义。**禁止** include CUTLASS/CuTe——用到的 mma atom 以自写 PTX 形式内置。
 - **模板库必须架构无关**：不得出现 `#if __CUDA_ARCH__` 分支或任何 arch 专属指令。全部符号在 sm_89/sm_90/sm_120 上以相同 PTX 编译。这是「一条指令路径」原则在模板层的可检查形式——CI 用三个 arch 标志各编一遍即可验证（§10）。M4 引入 TMA/wgmma 时，新增独立 header（`tma.cuh` / `wgmma.cuh`）并由 codegen 按目标架构择一 include，仍不在既有 header 内加分支。
 
 ---
 
 ## 7. JIT 与 Runtime 规范
 
-- 编译：NVRTC（首选，仅需驱动；`--std=c++17 -default-device`），nvcc 作 fallback 与 CI 交叉验证。
+- 编译：NVRTC（首选；`--std=c++17 -default-device -I$CUDA_HOME/include`），nvcc 作 fallback 与 CI 交叉验证。NVRTC 免去调起 nvcc 子进程，但**并非「仅需驱动」**——`libnvrtc` 与 `cuda_bf16.h` 都来自 toolkit，缺 `-I$CUDA_HOME/include` 则 bf16 头找不到。
 - **架构标志**：由当前设备的 compute capability 决定 `-arch=sm_89 | sm_90 | sm_120`（v0.1 不带 `a` 后缀，理由见 §2.2）。未识别的 CC 拒绝编译并明确报错，不静默回退到近似架构。
 - **架构能力查询**（`mtl/arch.py`）：启动时经驱动 API 读取 CC、SM 数、`MAX_SHARED_MEMORY_PER_BLOCK_OPTIN`、L2 容量，构成 `ArchInfo`。供 Pass 6 校验 smem 预算、供调优过滤非法 config。硬件参数一律查询，不硬编码。
 - 加载/调用：`cuda-python` 驱动 API（`cuModuleLoadData` / `cuLaunchKernel`）。参数 ABI：`void*` 指针（`tensor.data_ptr()`）+ `int32` 标量，按 `prim_func` 参数序打包。stream 取 `torch.cuda.current_stream()`。
@@ -467,7 +467,7 @@ torch 负责：embedding 查表、最终 softmax、采样（greedy/top-p）。
 | M2-2 | decode 正确性：`cache_seqlens` 随机（含边界 1 与 S_max）× num_split ∈ {1, 4, 16} | §9.4 全过 |
 | M2-3 | **split 自洽**：同输入下 num_split=1 与 num_split∈{4,16} 的输出 | `assert_close(rtol=5e-3, atol=5e-3)`——LSE combine 正确性的独立证据 |
 | M2-4 | prefill 性能：主力卡，S=4096, D=128, causal, Qwen 头配比 | ≥ **85%** 基线（flash-attn 2；不支持该卡则按协议以 SDPA-flash 替补并注明） |
-| M2-5 | decode 性能：主力卡，S_max ∈ {4k, 16k}, B ∈ {1, 8, 32} | ≥ **80%** FlashInfer |
+| M2-5 | decode 性能：主力卡，S_max ∈ {4k, 16k}, B ∈ {1, 8, 32} | ≥ **80%** FlashInfer。**实测约束（v0.5）**：FlashInfer 0.6.17 的 decode 路径不支持 group_size=6，而 Qwen2.5-1.5B 恰是 12:2（实测支持 1/2/3/4/8）。故主判据在 **16:2（group 8）** 上测——本条只规定 S_max 与 B，未钉死头配比；Qwen 真实配比另以 flash-attn 的 `flash_attn_with_kvcache` 为替补基线单独出表并注明（§10.0 替补基线条款） |
 | M2-6 | **sm_89 实卡一致性**：M2-1/M2-2 抽样 + M1-2 抽样于 4090 复跑 | 数值全过（首次第二架构实卡验证） |
 | M2-7 | 三 arch 编译 + Sanitizer（racecheck 重点覆盖 pipeline×softmax 交叠）+ 确定性 | 全绿 |
 
@@ -577,8 +577,21 @@ mini-tilelang/
 ### 14.3 项目专属的一次性设置
 
 - **ncu 性能计数器权限**（M1-7 的前置）：GeForce 卡默认限制非 admin 访问性能计数器。需设置内核模块参数 `NVreg_RestrictProfilingToAdminUsers=0` 并重启，或以 root 运行 ncu。**在 M0 期间就验证 `ncu` 能取到 shared memory 相关计数器**，不要等到 M1 验收当天。
+  - **实测结论（v0.5）**：在 AutoDL 的**容器**实例上，`ncu` 报 `ERR_NVGPUCTRPERM`，且容器内即使是 root 也无法修改该参数——它由宿主机的内核模块参数控制。因此**「能取到计数器」是一项选机器时就要确认的硬约束**，而不是装完环境再调的开关。M1-7 在这类实例上无法测量（不是未达标，是测不了）；处置只有两条：换一台能取计数器的机器复跑，或按 §10.0 书面修订 M1-7 的判据。报告里可附「swizzle vs 强制线性布局」的加速比作补充证据，但它**不构成 M1-7 通过**——SPEC 要的是 conflict 占访问数的定量比例。
 - **基线可用性预检**（M0 pin 版本时同步完成）：逐一确认 flash-attn / FlashInfer / vLLM 在 sm_120 上可用。任一不可用则按 §10.0 走 SDPA-flash 替补基线并在 `bench/requirements.lock` 旁记录原因——**这个确认要在 M0 做，因为 M2/M3 的性能门依赖它们**。
 - **交付卡环境对齐**：Pro 6000 与 H20 的环境须与主力卡同版本（驱动、toolkit、torch、基线库）。版本不一致的跨卡性能对比无效。
+
+### 14.4 无卡模式的能力边界（实测）
+
+开发机（AutoDL Pro 实例）的无卡模式**不只是没有 GPU**，还有硬性资源限额，实测 `memory.max = 2 GB`、`cpu.max = 50000/100000`（**0.5 核**）。网络带宽不受限。这决定了它只适合做 I/O 密集的准备工作：
+
+| 适合 | 不适合 |
+|---|---|
+| 下载模型权重、pip 包、预编译 wheel（网络不限速，3 GB 权重顺畅） | **从源码编译**（flash-attn 之类在 0.5 核上不可行，且单个 nvcc TU 就可能超 2 GB） |
+| `nvcc` / NVRTC 编译小 kernel（M0-0 的三 arch 检查，秒级） | 任何 kernel 执行、性能测量、`ncu` 剖析、`compute-sanitizer` |
+| 用 `cuobjdump --list-elf` 检查 wheel 内嵌 SASS 架构 | `torch.cuda.get_arch_list()`——无 GPU 时它短路返回 `[]`，**不能**用来判断 wheel 是否带 sm_120 |
+
+最后一行是个陷阱：HANDOFF §8 把「torch wheel 不带 sm_120 SASS」列为头号坑，而无卡模式下最直觉的检查手段恰好失效。可靠替代是对 `libtorch_cuda.so` 跑 `cuobjdump --list-elf`，无需设备。判定时须计入 CUDA 的同主版本二进制兼容：为 sm_X.Y 编的 cubin 可在 X.Z（Z ≥ Y）上运行，故官方 wheel 不含 sm_89 cubin 而由 sm_86 覆盖，属正常而非缺失。
 
 ---
 
@@ -586,6 +599,8 @@ mini-tilelang/
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.5 | 2026-08-18 | **实现期实测驱动的修订**（依据：M0 全项通过、M1/M2 在 RTX 5090 上的实跑报告，见 `reports/M{0,1,2}_*`）。① §10.3 M2-5 补注 FlashInfer 0.6.17 不支持 group_size=6 的实测事实与替补基线处置。② §14.3 补注容器实例拿不到 GPU 性能计数器，并把「能取计数器」提升为选机器时的硬约束。**未改动任何验收门槛或性能指标**——M1-7 与 M2-6 按 §10.0 如实记为未通过，处置留给评审。 |
+| v0.4 | 2026-08-17 | **实测驱动的修订**（依据：开发机 M0-0 首轮实跑，报告见 `reports/env_*.md`）。① §6 收紧模板 include 白名单：删去 `<cstdint>`——NVRTC 不带 C++ 标准库头，三 arch 一律 catastrophic error，定宽整型改为 `common.cuh` 内自定义别名。② §7 更正 NVRTC 描述：它免去 nvcc 子进程但**非「仅需驱动」**，必须给 `-I$CUDA_HOME/include` 才能找到 `cuda_bf16.h`；编译选项据此补全。③ §14.1 补充无卡模式的资源限额与其可做/不可做边界。**未改动任何验收门槛或性能指标。** |
 | v0.1 | 2026-08-17 | 初稿：单架构（sm_80/89）设计 → 提交前扩展为三目标（sm_89/90/120），加入 §2.2 架构支持矩阵与 §2.3 H20 分析 |
 | v0.3 | 2026-08-17 | ① **开发卡 / 交付卡分离**（§2.2）：日常开发改用 RTX 5090（可独占、随时可用优先于 10.6% 的 SM 数），RTX Pro 6000 与 H20 同为交付卡、仅里程碑门使用；两块 sm_120 卡同 CC 同带宽（1,792 GB/s），编译器开发无差异，三处劣化（显存 32/96 GB、SM 170/188、无 ECC）逐条给出处置。② §10.0/10.4/M3-4 相应更新：M3 升为四卡验证，sm_120 行改在 Pro 6000 实测，交付前须在两块交付卡上重跑调优。③ **新增 §14 开发与验收环境**：软件栈下限（CUDA ≥ 12.8、带 sm_120 SASS 的 torch wheel）、主机配置（不接显示器、供电散热、锁频、测量期独占）、一次性设置（ncu 计数器权限为 M1-7 前置、基线 sm_120 可用性预检）。原 §14 变更记录顺延为 §15 |
 | v0.2 | 2026-08-17 | ① 主力开发卡裁决：RTX Pro 6000（§2.2），5090 为同架构替补，4090 降为 sm_89 兼容/CI 卡，§13.3 关闭。② §10 重写为强验收框架：统一测量/数值/Sanitizer 协议、无豁免判定规则、验收报告入库制；M0–M3 各自给出核对项清单（含模型真实形状性能门 M1-6、bank conflict 证据门 M1-7、split 自洽门 M2-3、e2e top-1 一致率与困惑度门 M3-2/3-3、长跑稳定性门 M3-6）；跨卡验证逐级加码（M2 起加 sm_89 实卡，M3 须 H20 实卡）。③ §7 调优选择按 (arch, GPU 型号) 落盘。④ §12 增加 accept/ 与 reports/ 目录 |

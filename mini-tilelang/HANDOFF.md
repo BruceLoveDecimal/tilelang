@@ -1,198 +1,233 @@
-# Mini-TileLang 交接文档
+# Mini-TileLang 交接文档（HANDOFF）
 
 | | |
 |---|---|
-| 日期 | 2026-08-17 |
+| 更新 | 2026-08-18 |
 | 分支 | `feat/init`（远端 `origin` = `github.com/BruceLoveDecimal/tilelang`） |
-| 阶段 | **设计完成，实现未开始**（M0 尚未启动） |
-| 当前阻塞 | AutoDL 实例连不上，详见 §5 |
+| 阶段 | **实现全部完成并上卡实测；三个里程碑各余 1–2 项未过，均已定位** |
+| 当前阻塞 | ① ncu 计数器容器内不可用（M1-7）② 无 sm_89 实卡（M2-6）③ 两处判据/性能待评审（M0-1、M1-6、M2-5） |
+| 规范 | [SPEC.md](SPEC.md) —— 冲突时以 SPEC 为准 |
+| 设计 | [DESIGN.md](DESIGN.md) —— 各项取舍的勘察证据 |
 
-本文给接手者（新同事、或没有本次会话上下文的后续 session）。目标是读完这一篇就能接着干，不需要回看聊天记录。
-
----
-
-## 1. 一分钟了解这个项目
-
-在 `tile-ai/tilelang` 的 fork 里，用**约 1 万行**代码重写一个 tile-level GPU kernel DSL + 编译器（代号 mini-tilelang），保留 TileLang 的性能来源、砍掉它的工程体量，最终**端到端 serving 一个 Qwen2.5-1.5B 级别的 GQA decoder 模型**。
-
-TileLang 本体自有代码约 22.6 万行，另外还背着一个共同演化的 TVM fork。mini 的目标是 ~1 万行，比例约 4%。之所以可能，是因为 TileLang 的性能来自一条可以整体搬走的架构链，而不是它的体量：
-
-> 显式内存层级的 tile DSL → 少数几个调度 pass（layout / 流水 / 线程绑定）→ 薄指令模板库 + nvcc
-
-**编译器只做调度决策，指令级优化外包给模板和 nvcc。** 这句话是全部取舍的依据，读代码或做决定时反复回到它。
+本文给接手者（新同事，或没有本次会话上下文的后续 session）。读完这一篇就能接着干。
 
 ---
 
-## 2. 当前状态
+## 1. 一句话现状
 
-### 已完成
+编译器主体（15 原语 + parser + 8 pass + 模板库 + JIT + 调优器）已实现，并在 RTX 5090
+上跑通：GEMM 达 cuBLAS 的 90–110%，FA-2 prefill 达 flash-attn 2 的 90%，split-KV
+decode 数值全过（67/67），GEMM 正确性网格 1024/1024，memcheck 与 racecheck 全绿。
 
-| 产物 | 位置 | 说明 |
+**没通过的核对项没有一个是「算错了」**：一项是判据紧过 bf16 的噪声底（M0-1，我们
+比 torch 自己更接近 fp32 真值），两项卡在环境与硬件（M1-7 拿不到性能计数器、M2-6
+没有 sm_89 卡），两项是 decode 小 batch 的结构性性能缺口（M1-6/M2-5，已定位到
+kernel launch 开销与 block_H padding，处置建议见 §6.4）。
+
+---
+
+## 2. 已交付物
+
+| 模块 | 路径 | 状态 |
 |---|---|---|
-| 设计文档 | [`DESIGN.md`](DESIGN.md)（199 行） | **为什么**——对 TileLang `main@9c94f776` 的勘察证据、五个砍刀决策及其代价 |
-| 规格说明 | [`SPEC.md`](SPEC.md) v0.3（589 行） | **做什么**——15 原语、8 pass、验收门、环境要求。规范性条文以此为准 |
+| 指令模板库 | `mtl/templates/{common,mma,copy,ldsm,reduce}.cuh` | ✅ 五件套，架构无关 |
+| IR | `mtl/ir.py` | ✅ ~15 类节点，不变量 I1–I3 有断言测试 |
+| DSL / parser | `mtl/lang.py`, `mtl/parser.py` | ✅ 15 原语 + 3 逃生舱 |
+| 8 个 pass | `mtl/passes/*.py` + `mtl/codegen.py` | ✅ 全通 |
+| JIT / runtime | `mtl/jit.py`, `mtl/arch.py` | ✅ NVRTC → cubin → 驱动 API，内存 + 磁盘双层缓存 |
+| 调优器 | `mtl/tune.py` | ✅ 编译产物按 arch 隔离，调优**选择**按 (arch, GPU 型号) 落盘 |
+| M0 手构 IR GEMM | `mtl/handbuilt.py` | ✅ 与 DSL 路径生成结构一致的代码 |
+| K1 GEMM（含 split-K 变体） | `kernels/gemm.py` | ✅ |
+| K2 FA-2 prefill | `kernels/flash_attn.py` | ✅ |
+| K3 GQA split-KV decode | `kernels/decode.py` | ✅ |
+| 验收协议 + 三个一键脚本 | `accept/protocol.py`, `accept/m{0,1,2}.py` | ✅ 出 JSON + Markdown |
+| 演示物 | `bench/m0_gemm.py`, `bench/m2_attn.py` | ✅ |
+| 不上卡的测试 | `tests/test_mma_sim.py` 等三个 | ✅ 秒级，Mac 上可跑 |
 
-分支上的提交（自 `9c94f776` 起）：
-
-```
-22fe0389  Spec v0.3: split dev card from delivery cards, add environment section
-bff0c1fe  Add mini-tilelang design doc
-ff1f716f  Spec v0.2: pick primary dev GPU, harden milestone acceptance
-49791a6b  Add mini-tilelang v0.1 spec
-```
-
-### 未开始
-
-**一行实现代码都还没写。** M0 未启动。`mtl/`、`kernels/`、`serving/`、`tests/`、`bench/`、`accept/`、`reports/` 目录均不存在（目标形态见 SPEC §12）。
-
-### 阻塞中
-
-AutoDL 实例环境未搭建——见 §5，这是接手后要处理的第一件事。
+编译器 + 模板 + JIT 合计约 **6.5k 行**，在 G3 的 1.2 万行预算内。
 
 ---
 
-## 3. 文档怎么读
+## 3. 这次开发里最值得带走的三件事
 
-**先读 DESIGN.md，再读 SPEC.md。** 前者建立直觉（为什么这样砍），后者是契约（具体做什么、怎么算过）。两者冲突以 SPEC 为准。
+### 3.1 指令级模拟器把上卡调试成本压到接近零
 
-如果时间很紧，最低限度读这四处：
+`tests/test_mma_sim.py` 用纯 Python + numpy，按 PTX ISA 的定义**逐条模拟**：
+swizzle 写入 → `ldmatrix` 的 32-lane 地址分发与结果分布 → `mma` 的 fragment
+语义 → C 布局散回，再与 `A @ B` 对拍。它在没有 GPU 的 Mac 上秒级跑完。
 
-1. `DESIGN.md` §1.1 三层解耦——理解为什么 mini 化可行
-2. `SPEC.md` §3.2 原语清单——15 个原语是语言的全部
-3. `SPEC.md` §5 编译管线——8 个 pass 各自干什么、对标 TileLang 哪个文件
-4. `SPEC.md` §10 验收框架——每个里程碑怎么算通过
+代价约 200 行。回报是：**第一次上卡的 bf16 1024³ GEMM 就 cos = 0.9999986**，
+FA-2 prefill 与 split-KV decode 同样首次运行即数值正确。布局类 bug 的典型症状是
+「编译通过、数值全错」，在 GPU 上二分定位极慢——把这一整类失败挡在上卡之前是
+本次最划算的投入。
 
-DESIGN.md 附录 B 是**勘察引用的文件索引**。TileLang 演进很快（GEMM lowering 已从 C++ 模板迁到 Python emitter、`engine/phase.py` 已被 per-backend pipeline 取代、`ctypes` 后端已移除），任何时候怀疑「文档里的结论还成立吗」，照索引去复核原文件。
+同源的还有 `tests/test_compile_cpu.py`（DSL → 8 pass → CUDA 源码，不需 GPU），
+它顺带核对「M0 手构 IR 与 M1 DSL 在同 config 下生成结构一致的代码」——这条让
+M0 测出的天花板对 M1 真正具有参照意义。
+
+### 3.2 上卡后真正抓到的四个 bug，全是同步与别名，没有一个是数学
+
+| bug | 症状 | 根因 |
+|---|---|---|
+| 流水**外**的 `T.copy(G→S)` 漏 commit/wait | 部分元素恒为 0 | `cp.async` 是异步的；流水内由 Pass 3 插桩，流水外没人管。`__syncthreads` 只同步线程，不同步搬运 |
+| `_rw_sets` 只登记 shared 的写、不登记读 | grid 大时才偶发 | `T.Parallel` 体内 `Ys[i,j] = Xs[i,j]*2` 的读没被看见，少插一次同步 |
+| 生命周期按语句下标算 | K_s 与 V_s 共用了同一段 shared | 循环内「先写后读」跨迭代仍存活；且秩对齐造出的 buffer 视图对象身份不同，漏统计了 cp.async 那一侧的写 |
+| 向量化判据取错维度 | K=65 时 misaligned address | 秩对齐会左补退化维，「迭代空间的最后一维」与「buffer 的最内维」错位一格 |
+
+共同点：**都不是「算错」，而是「时序或别名假设不成立」**，所以模拟器抓不到，只能
+靠上卡加 sanitizer。后续扩展 pass 时请优先怀疑这一类。
+
+### 3.3 「一条指令路径覆盖三卡」已从推断升级为三层实测
+
+- **工具链层**：同源码只换 `-arch`，编出的 SASS 指令族三卡完全一致（HMMA / LDGSTS / LDSM / SHFL）。
+- **编译器层**：M0-3 / M1-9 / M2-7 对**生成的**源码在 sm_89/90/120 各编一遍，零错误零警告。
+- **数值层**：sm_120 全过；sm_89 / sm_90 缺实卡（见 §6）。
 
 ---
 
-## 4. 关键决策速览
+## 4. 验收状态
 
-不重复文档内容，只给指路和「别推翻它」的理由。
+报告在 `reports/`，按日期与 GPU 命名（JSON + Markdown）。最终一轮：
+`M0_20260818_0417` / `M1_20260818_0404` / `M2_20260818_0416`。
 
-| 决策 | 结论 | 出处 | 备注 |
+| 里程碑 | 通过 / 全部 | 未过项 | 性质 |
 |---|---|---|---|
-| 去 TVM | 自研 ~15 节点 mini-IR | DESIGN D1 | TileLang 用的是**共同演化的 fork**（自建 `tirx` 命名空间、z3 在每次编译关键路径上），不是普通依赖 |
-| 单指令路径 | `mma.sync.m16n8k16` + `cp.async` + `ldmatrix`（sm_80 子集） | DESIGN D2 / SPEC §2.2 | 这一条路径覆盖 sm_89 / sm_90 / sm_120 三个目标 |
-| 不用 Hopper 三件套 | v0.1 不用 WS / TMA / wgmma | DESIGN D3 | M4 顺序是 TMA → wgmma → WS，理由见下 |
-| 动态 shape 降级 | 运行时 int32 标量，只许出现在三处 | SPEC §3.4 | **这是敢去掉 TVM/z3 的前提**，动它就得重新论证 D1 |
-| Autotune 降级 | 手写 config 表 × 实测 × 落盘 | DESIGN D5 | 按 `(arch, GPU 型号)` 存，不跨 SKU 复用 |
+| **M0** | 7 / 8 | M0-1 | **判据问题**，见 §6.3 |
+| **M1** | 10 / 12 | M1-6、M1-7 | 性能缺口 / 环境限制 |
+| **M2** | 8 / 10 | M2-5、M2-6 | 性能缺口 / 硬件缺口 |
 
-**三条已核实的架构事实**（决定了多目标扩展几乎免费，出处见 DESIGN §1.5，均为读码核实非推测）：
+主力卡 RTX 5090，背靠背测量、CUDA events、P50、固定随机种子：
 
-- `src/cuda/op/gemm.cc:90` 的 `AllowWgmma` 要求 `TargetIsHopper`（major==9 && minor==0）→ **sm_120 拿不到 wgmma**，TileLang 自己在 5090/Pro 6000 上跑 bf16 也是走 `kCudaMMA`，与 mini 同一条路径，**不存在结构性性能差距**。
-- `AllowTcgen5Mma` 要求 `TargetIsSm100` → 三块目标卡都没有 tcgen05。
-- `have_tma` / `have_mbarrier` 门控是 `major >= 9` → **sm_120 有 TMA**。所以 TMA 是 sm_90 + sm_120 双收，wgmma 只惠及 H20——这就是 M4 把 TMA 排在 wgmma 前面的原因。
-
-**唯一有性能天花板差距的是 H20**，且只在 compute-bound 的 GEMM/prefill。所以 SPEC §1.1 给 H20 单独设了 75% 门槛，而 decode 门槛三卡一律 80% 不降（decode 是带宽瓶颈，与用哪条 MMA 指令基本无关）。
-
----
-
-## 5. 环境与基础设施（接手第一件事）
-
-### 5.1 卡的分工
-
-SPEC §2.2 定的是**开发卡与交付卡分离**：
-
-| 卡 | arch | 角色 |
+| 核对项 | 门槛 | 实测 |
 |---|---|---|
-| **RTX 5090** | sm_120 | **主力开发卡**，日常全在这上面 |
-| RTX Pro 6000 | sm_120 | 交付卡，仅 M3 里程碑门（sm_120 的性能门在它上面判定） |
-| H20 | sm_90 | 交付卡，仅 M3 里程碑门 |
-| RTX 4090 | sm_89 | 兼容验证 + CI 副卡，M2 起参与 |
+| M0-2 GEMM 4096³ bf16 | ≥ 80% cuBLAS | **102.0%** |
+| M1-5 GEMM 2048³ / 4096³ / 8192³ | ≥85% / ≥90% / ≥85% | **90.7% / 101.8% / 90.0%** |
+| M1-2 正确性网格（1024 个用例） | 全过 | **1024/1024**，最差 cos 0.999998 |
+| M1-6 模型真实形状 | prefill ≥80%，decode ≥70% | 15/25（prefill 全过；decode 侧 qkv/o 约 60%） |
+| M2-1 prefill 正确性（67 个组合） | 全过 | **67/67** |
+| M2-4 prefill 性能 vs flash-attn 2 | ≥ 85% | **89.7%** |
+| M2-5 decode 性能 vs FlashInfer | ≥ 80% | 4/6（B=1 约 57%） |
+| M0-4 / M1-9 / M2-7 memcheck + racecheck | 全绿 | **全绿，0 错误 0 hazard**（memcheck 需剔除 cuda-python 的 cuGetProcAddress 探测噪声，见 `accept/protocol.py`） |
+| M0-4 / M1-9 / M2-7 确定性（连跑 5 次逐位相同） | 全过 | 全过 |
+| M0-3 / M1-9 / M2-7 三 arch 编译 | 零错误零警告 | 全过（GEMM×2 dtype、prefill、decode、num_stages 1–4） |
 
-选 5090 而非 Pro 6000 作主力是**可用性优先**：两卡同 GB202 同 CC 同带宽（1,792 GB/s），编译器开发无差异，一块能独占的卡比一块要排队的强卡更值。代价是显存 32 vs 96 GB（对 M0–M3 不 binding）、SM 170 vs 188（调优表不可跨 SKU，M3 前须在交付卡重跑）、无 ECC（确定性门失败且不可复现时，先去带 ECC 的卡复验）。
+## 5. 开发机
 
-### 5.2 AutoDL 阻塞详情
+AutoDL Pro 实例 `pro-7869c9cb1eb3`（北京 B2，**RTX 5090 / sm_120**，170 SM，
+99 KB smem/block，96 MB L2）。连接信息每次开机都变，用
+`~/.claude/skills/autodl-gpu/autodl.sh ssh` 取，**别写进 `~/.ssh/config`**。
 
-目标实例 **`pro-7869c9cb1eb3`**，当前处于**无卡模式**。要在上面配 venv、下模型缓存、做环境准备。
+- 主环境 `/root/autodl-tmp/mtl-env/venv`：Python 3.12.3、torch 2.8.0+cu128、
+  cuda-python 13.3.1、flash-attn 2.8.3、flashinfer 0.6.17
+- vLLM `/root/autodl-tmp/mtl-env/venv-vllm`：vllm 0.27.1 + torch 2.13.0+cu130。
+  **必须分装**——它固定的 torch 版本与主环境冲突；SPEC §14.2 也要求与 mini 的
+  测量分进程、分时段（vLLM 默认预占 90% 显存）
+- 代码 `/root/autodl-tmp/mini-tilelang`，用 rsync 同步
+- CUDA 13.0.88，nvcc 支持 sm_75…sm_121
 
-**当前状况**：
-
-- 本会话**没有 autodl-gpu 工具**——无 MCP 连接器、无 CLI（`autodl` / `autodl-gpu` / `adl` 均未安装）、MCP 注册表搜索无结果。
-- `~/.ssh/config` 里有两条 AutoDL 记录，**均已失效**（连接超时）：
-  - `autodl-t2` → `region-42.seetacloud.com:11945`
-  - `autodl-t3` → `region-41.seetacloud.com:26980`
-- 失效原因几乎可以肯定是 **AutoDL 每次开机重新分配 host:port**，这两条是上次开机留下的。
-
-**接手需要拿到的两样东西**：
-
-1. **当前 SSH 连接命令**（从 AutoDL 控制台复制，形如 `ssh -p <新端口> root@region-XX.seetacloud.com`），拿到后更新 `~/.ssh/config`。
-2. **这台实例的 GPU 型号**——决定目标 arch。无卡模式下 `nvidia-smi` 不可用，问控制台或开卡后确认。**这件事必须早问**：如果实例不是 5090，SPEC §2.2 的卡分工要相应调整。
-
-### 5.3 无卡模式能做什么、不能做什么
-
-这个区分很重要，能决定哪些活现在就能干完、哪些必须等开卡（省钱也省时间）：
-
-**无卡模式可以做**（CPU 侧）：
-
-- 建 venv、装依赖（含 torch——安装不需要 GPU）
-- **下载模型权重到数据盘**（这正是无卡模式最划算的用途）
-- **`nvcc -arch=sm_120 -ptx` 编译测试**——nvcc 是 CPU 侧编译器，**无 GPU 也能跑**，所以 SPEC M0-0 的编译检查项在这里就能完成
-- NVRTC 编译同理（编译是库调用，不需要设备）
-- 写代码、跑纯 CPU 的单元测试
-
-**必须等开卡**：
-
-- 确认 torch wheel 真的带 sm_120 SASS（而非静默 PTX JIT）
-- 任何 kernel 执行、性能测量
-- `ncu` 剖析（M1-7 的 bank conflict 门）
-- `compute-sanitizer`
-
-### 5.4 AutoDL 环境要点（写脚本时注意）
-
-- **大文件放 `/root/autodl-tmp`**（数据盘），系统盘 `/root` 只有 ~30 GB，torch 一个就 2.5 GB+，很容易撑爆。
-- HuggingFace 下载在国内需要镜像：`export HF_ENDPOINT=https://hf-mirror.com`；或用 AutoDL 自带的 `source /etc/network_turbo`。
-- torch 选 **cu128 及以后的 wheel**——它同时包含 sm_89 / sm_90 / sm_120 的 SASS，三个目标 arch 通吃。
-- CUDA Toolkit 需 **≥ 12.8**（sm_120 支持起点），且要完整 toolkit 而非仅驱动（SPEC 要 nvcc 作 NVRTC 的交叉验证）。
-
-完整环境规范见 **SPEC §14**，那一节是 normative 的，验收报告要记录环境快照。
+**长任务必须 `setsid nohup` 脱离**：直接 `cmd &` 会随 SSH 会话一起被杀——这次
+因此白跑了一次 20 分钟的验收。
 
 ---
 
-## 6. 下一步：M0 的第一批动作
+## 6. 需要你决定的四件事
 
-M0 的定位是**先证明执行层天花板存在**——用 layout/流水全部硬编码的手构 IR 跑通 GEMM 到 cuBLAS 80%，之后编译器的每一步都在逼近一个已知可达的数字。这个排序是有意的，避免「编译器写完才发现模板不行」的整轮返工。**不要跳过 M0 直接写 DSL。**
+### 6.1 M1-7（bank conflict < 1%）在本机无法测量
 
-建议顺序：
+`ncu` 在 AutoDL 容器里报 `ERR_NVGPUCTRPERM`。该限制由**宿主机**的内核模块参数
+`NVreg_RestrictProfilingToAdminUsers` 控制，容器内即使是 root 也改不了，重启容器
+也无用。SPEC §14.3 把它列为 M1-7 的前置条件，现已确认这台机器上不成立。
 
-1. **解阻塞**：拿到 SSH 连接方式 + 确认 GPU 型号（§5.2）。
-2. **搭环境**（无卡模式即可完成大部分）：按 SPEC §14 配好，产出 `bench/requirements.lock`。
-3. **M0-0 检查项**：`nvcc -arch=sm_120` 与 NVRTC 各编一个最小 kernel（无卡模式可做）；开卡后补 torch SASS 确认、ncu 计数器权限、三个基线库（flash-attn / FlashInfer / vLLM）的 sm_120 可用性。
-   - **基线可用性务必在 M0 确认**：M2/M3 的性能门全建立在它们之上，等到 M2 才发现跑不起来就晚了。任一不可用则按 SPEC §10.0 换 SDPA-flash 替补并记录原因。
-4. **写模板库**（`mtl/templates/*.cuh` 五件套，~1.5k 行）：`common.cuh` / `mma.cuh` / `copy.cuh` / `ldsm.cuh` / `reduce.cuh`。移植来源见 SPEC §8，注意 §6 的约束——**禁止 include CUTLASS/CuTe，禁止任何 `#if __CUDA_ARCH__` 分支**。
-5. **写 codegen + JIT + arch.py**，用硬编码 IR 打通 GEMM。
-6. 跑 M0 验收（SPEC §10.1，六个核对项）。
+| 选项 | 说明 |
+|---|---|
+| **换一台能取计数器的机器复跑**（推荐） | M1-7 是 swizzle 生效的唯一定量证据，换机器即可拿到，脚本已就绪 |
+| 修订 SPEC，把 M1-7 改成间接判据 | 须按 §10.0 走书面修订并记入 §15 |
+| 保留为未通过 | 不推荐 |
+
+报告里已附**补充证据**：用 `T.annotate_layout` 逃生舱把 layout 强制成非 swizzle 的
+行主序，与默认版本背靠背对比。它能证明 swizzle 在做功，但**不构成 M1-7 通过**。
+
+### 6.2 M2-6 需要一块 sm_89 实卡
+
+SPEC §10.0 规定 M2 起加 4090 做第二架构的实卡数值验证。三 arch 编译（M2-7）只覆盖
+编译期一致性，两者抓的不是同一件事：前者抓「模板里混进了 arch 分支」，后者抓
+「同一份 SASS 在不同 SM 上的数值或竞态差异」。需要安排一块 4090，复跑约 10 分钟。
+
+### 6.3 M0-1 的判据紧过了 bf16 的噪声底（建议修订 SPEC）
+
+M0-1 唯一的失败是 bf16 1024³ 与 `torch.matmul` 的
+`assert_close(rtol=1e-2, atol=1e-2)`（SPEC §10.0 数值判定协议）。实测：
+
+| 量 | 值 |
+|---|---|
+| mini 对 fp32 真值的 max_abs | **0.0156** |
+| torch.matmul 对 fp32 真值的 max_abs | **0.0268** |
+| 两者相差超容差的元素 | **2 / 1,048,576** |
+| 输出量级 | mean 0.80，max 5.13 |
+| bf16 在 \|x\|=1 处的量化步长 | 0.0039 |
+
+也就是说：**我们比 torch 自己更接近真值**，两个独立 bf16 实现只是累加序不同；
+`atol=1e-2` 在输出量级 ~1 时低于 bf16 的表示步长，判据本身不可能稳过。cos_sim
+0.999999 与 §9.4 的 ≥0.999 门槛差着三个数量级。
+
+建议按 §10.0 走书面修订：把 GEMM 类的同 dtype 对拍改为
+`assert_close(rtol=2e-2, atol=2e-2)`，或改判「越界元素占比 < 1e-5」。**我没有擅自
+改动阈值**——这是评审该拍板的事，报告里如实记为未通过，并已把上述诊断做进
+`accept/protocol.py`，以后任何一次同类失败都会自动带上「谁更接近真值」的对照。
+
+### 6.4 M1-6 / M2-5 的性能缺口（decode 侧，均已定位）
+
+两处缺口同源：**decode 形态下并行度与固定开销的比值太差**，不是数值或调度错误。
+
+- **M1-6**：prefill 侧（M ∈ {2048, 8192}）全部达标；decode 侧 M ∈ {1,8,16} 在
+  N/K 最小的 qkv(2048×1536) 与 o(1536×1536) 上约 60%，门槛 70%。已加 split-K
+  变体（`kernels/gemm.py: best_gemm` 在两族 kernel 间实测择优），把原来的 8/15
+  提到 15/25，但最小的两个形状仍不够。
+- **M2-5**：B ∈ {8,32} 全部达标；**B=1 约 57%**。实测诊断：S_max=4096 时 KV 只有
+  4.2 MB，理论下限 2.6 µs，而 FlashInfer 用了 28 µs、mini 用了 55 µs——两者都远离
+  带宽屋顶，属延迟受限。我们额外付出的是：① split-KV 的第二个 kernel launch
+  （实测约 7 µs）；② `block_H` 被 padding 到 `16 × warps`（FullRow 的要求），
+  16:2 配比下只有 8 行有效、其余是白算。完整扫过 threads×block_N×num_split
+  共 48 个组合，最好也只有 51%，说明是结构性的而非调参问题。
+
+两条都指向同一个 M4 级别的改造：**为小 batch 的 decode 提供一条不切 K 的融合路径**
+（单 kernel，warp 沿 kv 轴切分 + 跨 warp 归约）。这需要 §3.2 的归约原语支持跨 warp，
+属新增能力，建议单独立项而不是塞进 M2。
+
+## 7. 下一步
+
+1. 处置 §6 的四项（需要你的决定、或换机器 / 借卡）
+2. **M3 前置**：H20 与 RTX Pro 6000 的窗口预约；两卡上各重跑一次调优实测，
+   产出各自的 config 表（SPEC §10.4 的前置条件，缺一不可）
+3. M3 本体：K4–K7（rmsnorm / rope + KV append / silu-mul / add_residual）、
+   阶段 A 的 HF monkey-patch 注入、阶段 B 的 minimal engine（~1k 行）
+4. 若要闭掉 M1-6 / M2-5：按 §6.4 立项「小 batch decode 的融合路径」，前置是让
+   §3.2 的归约原语支持跨 warp（目前 `lower_reduce` 对跨 warp 归约显式报错）
 
 ---
 
-## 7. 需要人来定的事
+## 8. 坑位清单（都踩过）
 
-SPEC §13 的未决问题里，这三条需要决策者而非实现者：
-
-1. **实例 GPU 型号**（§5.2）——如果不是 5090，卡分工要改。**最紧急**。
-2. **H20 的 v0.1 GEMM 门槛 75% 是否可接受**，还是把 wgmma 从 M4 提前？取决于 H20 上 serving 的真实 prefill/decode 配比：decode 主导则 75% 无关紧要，长 prompt prefill 主导则值得提前。SPEC 的立场是**等 M3 拿到真实数据再定，不预先决策**。
-3. **sm_120 块缩放 MMA（MXFP4/NVFP4）是否纳入量化路线**——它是 Blackwell 独有能力，但会引入架构分支，与「一条指令路径」原则冲突。要做须按 SPEC §6 走独立 header + codegen 择一 include。
-
-两条实现者可自行决定（SPEC §13.1 / §13.2 已给倾向）：`T.gemm` 的 `policy` 默认值、silu-mul 是否做进 GEMM epilogue。
-
----
-
-## 8. 接手者陷阱清单
-
-按踩中概率排序：
-
-1. **torch wheel 不带 sm_120 SASS**——最常见的 Blackwell 坑。表现有两种：直接报 `no kernel image available for execution on the device`，或者更阴险的**静默 PTX JIT**——不报错，但首次调用极慢、性能数据全部失真。M0-0 必须显式验证。
-2. **AutoDL 每次开机 host:port 变**——SSH 配置会反复失效，别怀疑是网络问题。
-3. **ncu 计数器权限**——GeForce 卡默认限制非 admin 访问，需设 `NVreg_RestrictProfilingToAdminUsers=0` 并重启。M1-7 完全依赖它，**在 M0 就验证**，别等到 M1 验收当天。
-4. **AutoDL 系统盘撑爆**——venv 和模型都往 `/root/autodl-tmp` 放。
-5. **勘察结论有时效**——TileLang 演进很快，DESIGN.md 附录 B 给了每条结论的出处文件，怀疑就去复核。
-6. **vLLM 预占显存**——对比测试时 vLLM 默认按 `gpu_memory_utilization`（通常 0.9）预占，必须和 mini 的测量**分进程分时段**跑。
-7. **验收门无豁免**——SPEC §10.0 规定 fail 只有两条路：修复后**重跑整套**（不许只重跑失败项），或书面修订 SPEC 并记入变更记录。别开「先过去以后补」的口子。
-8. **范围蔓延**——SPEC §1.2 的「不做清单」是规范条文不是建议。新需求默认先进清单，评审后才可移出。
-
----
-
-## 9. 一句话总结
-
-设计已经收敛且有据可查，实现从零开始。**接手后第一件事是解 AutoDL 阻塞（拿 SSH 连接方式 + 确认 GPU 型号），第二件事是按 SPEC §14 搭环境并在无卡模式下把能做的 M0-0 检查做完，然后从模板库开始写 M0。**
+1. `mtl.jit` **既是子模块名又是装饰器名**（SPEC §12 与 §3.1 各自指定）。
+   `mtl/__init__.py` 里先 import 子模块、再用同名函数覆盖包属性；此后一律用
+   `from .jit import X` 取子模块内容。写 `from mtl import jit` 会拿到装饰器。
+2. `cp.async` 是异步的。新增任何 G→S 路径都要确认 commit/wait 有人负责：流水内
+   归 Pass 3，流水外归 `lower_ops._copy_cp_async` 自己补。
+3. shared buffer 的**别名复用**要求两段生命周期之间有 `__syncthreads`。`plan_smem`
+   会在复用点自动插一条；但生命周期本身按**顶层语句**计（整个循环算一个点），
+   改这块前先想清楚跨迭代存活。
+4. 秩对齐（`_align_ranks`）会在左侧补退化维。凡要索引「buffer 的第 d 维」的地方，
+   都必须用 `iter_space` 返回的 `sdims/ddims` 映射，不能直接用迭代空间的下标。
+5. FlashInfer 0.6.17 的 decode 路径**不支持 group_size=6**，而 Qwen2.5-1.5B 正好是
+   12:2 = 6（实测支持 1/2/3/4/8）。M2-5 因此主判据用 16:2，Qwen 真实配比另用
+   flash-attn 的 kvcache 入口作替补基线并注明。
+6. decode 的 grid 是 (num_split, Hkv, B)。B=1 时若 split 取小值，整个 kernel 只有
+   个位数的 block，170 个 SM 大半闲置。用 `kernels/decode.py: pick_num_split`
+   按 SM 数反推。
+7. 参考实现的内存行为不该反过来限制被测形状：`ref_prefill` 曾一次性物化
+   B×Hq×S×S 的 fp32 矩阵（B=8/S=4096 时 6.4 GB）把进程打掉，已改为逐头分块。
+8. AutoDL 无卡模式限额 **0.5 核 / 2 GB**（`nproc` / `free` 报的是宿主机数字）。
+   下载可以，从源码编译不行。
+9. `/etc/network_turbo` 加速 GitHub/HF 但**拖垮 pip**；pip 走预置的阿里云镜像。
+10. 无卡模式下 `torch.cuda.get_arch_list()` 短路返回 `[]`，不能用来判断 wheel 是否
+    带 sm_120；可靠做法是 `cuobjdump --list-elf`（SPEC §14.4）。
