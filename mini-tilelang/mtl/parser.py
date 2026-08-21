@@ -52,8 +52,17 @@ class Region:
         # 起点维数少于 buffer 维数时（如 A[i, j] 指向 (BM, BK) 的窗口），右侧补 0
         while len(starts) < len(self.buffer.shape):
             starts.append(Const(0))
+        # extents 取自对侧，秩未必与本侧 buffer 一致（`T.copy(W[k], W_s)` 里 W 是
+        # 1D 而 W_s 是 2D）。这里把两者对齐到**本侧 buffer 的秩**：多出来的前导
+        # 退化维丢掉、缺的补 1。真正跨秩的对齐留给 Pass 4 的 _align_ranks。
+        while len(ext) > len(starts) and ext[0] == 1:
+            ext.pop(0)
         while len(ext) < len(starts):
             ext.insert(0, 1)
+        if len(ext) != len(starts):
+            raise ParseError(
+                f"{self.buffer.name} 的区域尺寸 {ext} 无法对齐到 {len(starts)} 维"
+                "（对侧给出的尺寸里有非退化的多余维）")
         return BufferRegion(self.buffer, starts, ext)
 
 

@@ -62,17 +62,31 @@ class CudaCodegen:
                 else:
                     lit = f"{v!r}f"
                 if e.dtype in ("float16", "bfloat16"):
-                    # 半精度常量必须显式构造：否则 `cond ? bf16 : 0.0f` 这样的三元式
-                    # 两侧可互相隐式转换，nvcc/NVRTC 判为 ambiguous 而拒编。
                     return f"tl::cvt<{ctype(e.dtype)}>({lit})"
                 return lit
+            # 半精度常量一律显式构造——整型字面量同样会造成重载二义：`0 - bf16`
+            # 里内置的 arithmetic-arithmetic 与 cuda_bf16.h 的 operator- 都能匹配。
+            # 一元负号会生成 Const(0, dtype)，正是这条路径。
+            if e.dtype in ("float16", "bfloat16"):
+                return f"tl::cvt<{ctype(e.dtype)}>({float(v)!r}f)"
             return str(int(v))
 
         if isinstance(e, Var):
             return e.name
 
         if isinstance(e, BinOp):
-            a, b = self.ex(e.a), self.ex(e.b)
+            # 混合精度的显式提升：`bf16 * float` 在 CUDA 里是二义的
+            # （内置的 arithmetic*arithmetic 与 cuda_bf16.h 的 operator* 都能匹配），
+            # nvcc/NVRTC 直接拒编。IR 层已经把结果 dtype 提升成 fp32，这里把窄边
+            # 也显式转过去，让重载选择唯一。
+            def _opnd(sub, other_dtype):
+                txt = self.ex(sub)
+                if sub.dtype != other_dtype and sub.dtype in ("float16", "bfloat16"):
+                    self.needs.add("common")
+                    return f"tl::cvt_f32({txt})"
+                return txt
+
+            a, b = _opnd(e.a, e.b.dtype), _opnd(e.b, e.a.dtype)
             op = e.op
             if op == "//":
                 # 整数除法：IR 语义是 floor div，但索引算术恒非负，故与 C 的

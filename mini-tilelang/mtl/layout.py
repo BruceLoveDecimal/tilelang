@@ -322,6 +322,34 @@ def mma_a_layout(block_m: int, block_k: int, warps_m: int, warps_n: int) -> Frag
     return FragmentLayout((block_m, block_k), atoms, warps_m * 32)
 
 
+def reduced_layout(src: FragmentLayout, dim: int) -> FragmentLayout:
+    """src 沿 `dim` 归约之后的 1D 布局。
+
+    把 src 的原子分解原样搬过来，只处理被归约掉的那一维：
+
+    * 该维上的 **local** 原子直接丢弃——归约后每个线程在这一维只剩一个值，
+      留着只会白占寄存器；
+    * 该维上的 **lane / warp** 原子降为冗余维（stride=0）。它们不能丢：归约结果
+      在这些 lane/warp 上是**广播**存在的（shuffle 蝶形之后人手一份），布局必须
+      如实反映，否则正向求值会算出不存在的线程。
+
+    这样得到的布局，在 mma 累加器上与手写的 `row_layout` 逐原子一致，同时又能处理
+    `default_fragment` 这类非 gemm 来源——rmsnorm 的 `T.Parallel` 累加正是后者。
+    """
+    keep = [d for d in range(len(src.shape)) if d != dim]
+    if len(keep) != 1:
+        raise ValueError(f"只支持 2D 沿一维归约到 1D，实得 shape={src.shape} dim={dim}")
+    atoms = []
+    for a in src.atoms:
+        if a.dim == dim:
+            if a.src == "local":
+                continue
+            atoms.append(FragAtom(a.src, a.extent, 0, 0))
+        else:
+            atoms.append(FragAtom(a.src, a.extent, 0, a.stride))
+    return FragmentLayout((src.shape[keep[0]],), tuple(atoms), src.threads)
+
+
 def row_layout(block_m: int, warps_m: int, warps_n: int = 1) -> FragmentLayout:
     """1D 行统计量（online softmax 的 m/l）的分布：与 C 的行分布一致。
 

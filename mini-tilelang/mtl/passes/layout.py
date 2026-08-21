@@ -18,7 +18,8 @@ from typing import Dict, List, Optional, Tuple
 from .. import ir
 from ..ir import Buffer, Evaluate, GemmOp, ReduceOp, CopyOp, FillOp
 from ..layout import (FragAtom, FragmentLayout, choose_shared_layout,
-                      mma_c_layout, resolve_annotation, row_layout)
+                      mma_c_layout, reduced_layout, resolve_annotation,
+                      row_layout)
 
 
 class LayoutError(RuntimeError):
@@ -60,15 +61,19 @@ def default_fragment(shape: Tuple[int, ...], threads: int) -> FragmentLayout:
             f"fragment {shape} 的元素数 {total} 不能被 threads={threads} 整除；"
             "v0.1 不支持带尾数的寄存器 tile（SPEC §3.2 alloc_fragment）。")
     inner = shape[-1]
+    nw = threads // 32
     if inner % 32 == 0:
         atoms = [FragAtom("lane", 32, len(shape) - 1, 1),
                  FragAtom("local", inner // 32, len(shape) - 1, 32)]
-        rest = total // inner
-        acc = 1
-        for d in range(len(shape) - 2, -1, -1):
-            atoms.append(FragAtom("local", shape[d], d, 1))
-        # warp 维挂在最外层
-        atoms.append(FragAtom("warp", threads // 32, 0, 0))
+        if len(shape) == 2 and shape[0] % nw == 0:
+            # 外层维分给 warp。不这么做的话每个 warp 都持有整份数据
+            # （threads=256 时是 8 倍冗余），寄存器和算力双浪费。
+            atoms.append(FragAtom("local", shape[0] // nw, 0, 1))
+            atoms.append(FragAtom("warp", nw, 0, shape[0] // nw))
+        else:
+            for d in range(len(shape) - 2, -1, -1):
+                atoms.append(FragAtom("local", shape[d], d, 1))
+            atoms.append(FragAtom("warp", nw, 0, 0))
         return FragmentLayout(shape, atoms, threads)
     raise LayoutError(
         f"fragment {shape} 的最内维 {inner} 不是 32 的倍数，且未被任何 gemm/reduce "
@@ -118,22 +123,25 @@ def run(func: ir.PrimFunc, threads: int,
                 "尚未由任何 gemm 定下。v0.1 只支持「上一个 gemm 的累加器直接作为"
                 "下一个 gemm 的 A」这一种寄存器操作数形态（SPEC §10.3 M2）。")
 
-    # ---- 3. reduce 的 dst：跟随 src 的行分布 ----
+    # ---- 3. reduce 的 dst：由 src 的分布推导 ----
+    #
+    # src 有两种来源：mma 累加器（attention 的 online softmax），与 T.Parallel 累加
+    # 出来的普通寄存器 tile（rmsnorm 的平方和）。后者没有 gemm 替它定布局，这里补
+    # 一个默认分布，再统一用 reduced_layout 推 dst——两条路径共用同一套推导。
     for r in reduces:
         src, dst = r.src.buffer, r.dst.buffer
         if src.layout is None:
-            raise LayoutError(
-                f"T.reduce_* 的 src {src.name!r} 没有 layout——它必须先由某个 gemm "
-                "定下分布（v0.1 的归约只作用于 mma 累加器）。")
-        if dst.layout is not None:
-            continue
-        wm, wn = split.get(id(src), (warps, 1))
+            src.layout = (resolve_annotation(annotations[src.name], src.shape[-2],
+                                             src.shape[-1], src.dtype)
+                          if src.name in annotations
+                          else default_fragment(src.shape, threads))
         keep = [d for d in range(len(src.layout.shape)) if d != r.dim]
         if len(keep) != 1 or keep[0] != 0:
             raise LayoutError(
                 f"v0.1 只支持沿最后一维归约到 1D（实得 dim={r.dim}，"
                 f"src 维数 {len(src.layout.shape)}）——SPEC §3.2。")
-        dst.layout = row_layout(src.layout.shape[0], wm, wn)
+        if dst.layout is None:
+            dst.layout = reduced_layout(src.layout, r.dim)
 
     # ---- 4. 1D 行统计量：与同 block_M 的累加器共用行分布 ----
     #
@@ -145,13 +153,23 @@ def run(func: ir.PrimFunc, threads: int,
     for g in gemms:
         BM = g.C.extents[-2]
         rows_seen.setdefault(BM, split[id(g.C.buffer)])
+    # 非 gemm 来源的 2D fragment 同样能给 1D 统计量定分布（rmsnorm 的形态）
+    two_d = {}
+    for s2 in ir.post_order_stmts(func.body):
+        if isinstance(s2, ir.Alloc) and s2.buffer.scope == "fragment" \
+                and len(s2.buffer.shape) == 2 and s2.buffer.layout is not None:
+            two_d.setdefault(s2.buffer.shape[0], s2.buffer.layout)
     for s in ir.post_order_stmts(func.body):
         if isinstance(s, ir.Alloc) and s.buffer.scope == "fragment" \
                 and s.buffer.layout is None and len(s.buffer.shape) == 1:
             n = s.buffer.shape[0]
-            if n in rows_seen and s.buffer.name not in annotations:
+            if s.buffer.name in annotations:
+                continue
+            if n in rows_seen:
                 wm, wn = rows_seen[n]
                 s.buffer.layout = row_layout(n, wm, wn)
+            elif n in two_d:
+                s.buffer.layout = reduced_layout(two_d[n], 1)
 
     # ---- 5. 其余 fragment：默认布局 ----
     for s in ir.post_order_stmts(func.body):
