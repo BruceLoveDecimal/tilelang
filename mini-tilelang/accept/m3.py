@@ -40,6 +40,11 @@ BF = torch.bfloat16
 # ---------------------------------------------------------------------------
 # 参考实现（torch fp32）
 # ---------------------------------------------------------------------------
+def _cos(a, b):
+    return torch.nn.functional.cosine_similarity(
+        a.float().flatten(), b.float().flatten(), dim=0).item()
+
+
 def ref_rmsnorm(x, w, eps=1e-6):
     xf = x.float()
     return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)) * w.float()
@@ -347,18 +352,240 @@ def check_e2e(rep: Report, model_path: str, quick: bool):
 
 
 def check_not_done(rep: Report):
-    """把没做的三项如实登记，而不是从报告里省略掉。
+    """把无法在本机判定的项如实登记，而不是从报告里省略掉。
 
     SPEC §10.0：全项 pass 才算通过，不存在「没测的项不算」。报告必须能回答
     「这个里程碑还差什么」，所以缺项要出现在清单里。
     """
     rep.add(Check("M3-4", "G1 分架构性能表（sm_90 在 H20、sm_120 在 Pro 6000 实测）",
                   False, "**未执行**：无交付卡。SPEC §10.4 明确该行不得用 5090 折算。"))
-    rep.add(Check("M3-5", "e2e 吞吐：decode tokens/s ≥ 3× HF eager 且 ≥ 60% vLLM",
-                  False, "**未实现**：依赖阶段 B 的 minimal engine（SPEC §9.3），"
-                         "本次只完成了阶段 A 的 kernel 注入。"))
-    rep.add(Check("M3-6", "长跑稳定性：B=8 连续生成 30 分钟，吞吐漂移 < 5%",
-                  False, "**未实现**：同上，依赖阶段 B engine。"))
+
+
+def _engine_and_ref(model_path):
+    from serving.engine import Engine
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(model_path)
+    eng = Engine(model_path, max_batch=8, max_seq=4096)
+    return eng, tok
+
+
+def check_engine(rep: Report, model_path: str, quick: bool):
+    """阶段 B engine 的正确性：与阶段 A 注入后的 HF 走同一条贪心轨迹。
+
+    先验正确性再谈吞吐——否则「快」没有意义。这里比的是 engine 与 HF 原生的
+    贪心输出，判据同 M3-2（自由生成 + teacher-forced 两个口径都给）。
+    """
+    try:
+        eng, tok = _engine_and_ref(model_path)
+    except Exception as e:
+        rep.add(Check("M3-B", "阶段 B engine 正确性", False,
+                      f"engine 构建失败：{type(e).__name__}: {str(e)[:200]}"))
+        return None, None
+    from transformers import AutoModelForCausalLM
+    hf = AutoModelForCausalLM.from_pretrained(model_path,
+                                              torch_dtype=BF).cuda().eval()
+    prompts = ["The capital of France is", "北京是中国的",
+               "def fibonacci(n):", "光合作用的化学方程式为"]
+    if not quick:
+        prompts += ["Explain why the sky appears blue:", "1, 1, 2, 3, 5, 8,",
+                    "人工智能的发展历程可以分为", "To be or not to be,"]
+    n_tok = 16 if quick else 48
+    same = total = 0
+    tf_same = tf_total = 0
+    rows = []
+    with torch.no_grad():
+        for p in prompts:
+            ids = tok(p, return_tensors="pt").input_ids.cuda()
+            ref = hf.generate(ids, max_new_tokens=n_tok, do_sample=False,
+                              pad_token_id=tok.eos_token_id)[0, ids.shape[1]:]
+            got = eng.generate(ids, max_new_tokens=n_tok)[0]
+            m = int((ref == got).sum())
+            same += m
+            total += n_tok
+            # teacher-forcing：喂 HF 自己的 token 序列，只比每一步的 argmax。
+            # 自由生成里一次分歧就全程走散，两个口径都给才能区分「错了几次」
+            # 与「错了多久」——与 M3-2 用同一把尺子。
+            logits = eng.prefill(ids)
+            for rt in ref.tolist():
+                tf_total += 1
+                tf_same += int(logits.argmax(-1).item() == rt)
+                logits = eng.decode_step_fast(
+                    torch.tensor([rt], device="cuda", dtype=torch.long))
+            rows.append([p[:24], f"{m}/{n_tok}",
+                         repr(tok.decode(got.tolist())[:40])])
+    # 逐步 logits 诊断：engine 与 HF 的 cos 随上下文变长如何变化。
+    # 若 cos 稳定在 0.999+ 而 argmax 仍常不同，那是 logit 打平（同 M3-2）；
+    # 若 cos 随步数下滑，问题在 decode 路径本身（KV cache 或 split-KV 注意力）。
+    diag = []
+    try:
+        hf2 = hf                       # 复用已加载的那份，别再占 3 GB
+        ids = tok(prompts[0], return_tensors="pt").input_ids.cuda()
+        with torch.no_grad():
+            o = hf2(ids, use_cache=True)
+            past, lh = o.past_key_values, o.logits[:, -1]
+        le = eng.prefill(ids)
+        diag.append((0, _cos(le, lh), int(le.argmax(-1) == lh.argmax(-1))))
+        cur = lh.argmax(-1)
+        for st in range(1, 33):
+            with torch.no_grad():
+                o = hf2(cur.view(1, 1), past_key_values=past, use_cache=True)
+                past, lh = o.past_key_values, o.logits[:, -1]
+            le = eng.decode_step_fast(cur)
+            diag.append((st, _cos(le, lh), int(le.argmax(-1) == lh.argmax(-1))))
+            cur = lh.argmax(-1)
+        torch.cuda.empty_cache()
+        rep.table("M3-B 逐步 logits 诊断（engine vs HF，喂 HF 自己的 token）",
+                  ["第几步", "cos", "argmax 一致"],
+                  [[d[0], f"{d[1]:.6f}", "✅" if d[2] else "❌"] for d in diag])
+    except Exception as e:
+        rep.table("M3-B 逐步 logits 诊断", ["说明"],
+                  [[f"未能执行：{type(e).__name__}: {str(e)[:140]}"]])
+
+    rate = same / total if total else 0.0
+    tf_rate = tf_same / tf_total if tf_total else 0.0
+    cos_tail = f"；逐步 cos 末值 {diag[-1][1]:.6f}" if diag else ""
+    rep.add(Check("M3-B", f"阶段 B engine 贪心一致性（{len(prompts)} 条 × {n_tok} token）",
+                  rate >= 0.995,
+                  f"自由生成 {rate * 100:.2f}%（{same}/{total}）；"
+                  f"teacher-forced 逐位置 {tf_rate * 100:.3f}%"
+                  f"（{tf_same}/{tf_total}）" + cos_tail))
+    rep.table("M3-B engine 输出", ["prompt", "自由生成一致", "engine 输出"], rows)
+    del hf
+    torch.cuda.empty_cache()
+    return eng, tok
+
+
+def check_throughput(rep: Report, eng, tok, model_path: str, quick: bool):
+    """M3-5：decode tokens/s ≥ 3× HF eager，且 ≥ 60% vLLM。"""
+    if eng is None:
+        rep.add(Check("M3-5", "e2e 吞吐", False, "engine 不可用"))
+        return
+    import subprocess
+    from transformers import AutoModelForCausalLM
+
+    S_pre = 512 if quick else 2048
+    n_dec = 64 if quick else 256
+    Bs = [1] if quick else [1, 8]
+    rows, gates = [], []
+
+    hf = AutoModelForCausalLM.from_pretrained(model_path,
+                                              torch_dtype=BF).cuda().eval()
+    hf.config._attn_implementation = "eager"
+    for B in Bs:
+        ids = torch.randint(1000, 20000, (B, S_pre), device="cuda")
+        # mini engine
+        eng.generate(ids, max_new_tokens=4)                 # warmup
+        torch.cuda.synchronize()
+        t0 = time.time()
+        eng.generate(ids, max_new_tokens=n_dec)
+        torch.cuda.synchronize()
+        t_mini = time.time() - t0
+        tps_mini = B * n_dec / t_mini
+        # HF eager
+        with torch.no_grad():
+            hf.generate(ids, max_new_tokens=4, do_sample=False,
+                        pad_token_id=tok.eos_token_id)
+            torch.cuda.synchronize()
+            t0 = time.time()
+            hf.generate(ids, max_new_tokens=n_dec, do_sample=False,
+                        pad_token_id=tok.eos_token_id)
+            torch.cuda.synchronize()
+            t_hf = time.time() - t0
+        tps_hf = B * n_dec / t_hf
+        ratio = tps_mini / tps_hf
+        gates.append(ratio >= 3.0)
+        rows.append([f"B={B} prefill {S_pre} + decode {n_dec}",
+                     f"{tps_mini:.1f}", f"{tps_hf:.1f}", f"{ratio:.2f}×",
+                     "✅" if ratio >= 3.0 else "❌"])
+        torch.cuda.empty_cache()
+    del hf
+    torch.cuda.empty_cache()
+    rep.add(Check("M3-5.hf", "e2e 吞吐：decode tokens/s ≥ 3× HF eager（同卡）",
+                  all(gates), "; ".join(r[0] + " → " + r[3] for r in rows)))
+    rep.table("M3-5 吞吐 vs HF eager",
+              ["config", "mini tok/s", "HF eager tok/s", "倍数", "判定"], rows)
+
+    rep._mini_tps = float(rows[-1][1])          # 交给 check_vllm 用
+
+
+def check_vllm(rep: Report, model_path: str, quick: bool):
+    """M3-5 的 vLLM 一半。**必须在 engine 与 HF 都释放之后再跑**。
+
+    vLLM 默认按 gpu_memory_utilization 预占显存（这里 0.85）；与 mini 的测量同时
+    在卡上，它会直接起不来（实测报 EngineCore 初始化失败）。SPEC §14.2 写的
+    「分进程、分时段」不是建议，是它能跑起来的前提。
+    """
+    import subprocess
+    vllm_py = "/root/autodl-tmp/mtl-env/venv-vllm/bin/python"
+    script = str(ROOT / "bench" / "_vllm_decode.py")
+    mini_tps = getattr(rep, "_mini_tps", None)
+    if mini_tps is None:
+        rep.add(Check("M3-5.vllm", "e2e 吞吐 ≥ 60% vLLM", False, "缺少 mini 的对照数字"))
+        return
+    if not pathlib.Path(vllm_py).exists():
+        rep.add(Check("M3-5.vllm", "e2e 吞吐 ≥ 60% vLLM", False, "vLLM venv 不存在"))
+        return
+    S_pre = 512 if quick else 2048
+    n_dec = 64 if quick else 256
+    B = 1 if quick else 8
+    try:
+        r = subprocess.run([vllm_py, script, "--model", model_path,
+                            "--prefill", str(S_pre), "--decode", str(n_dec),
+                            "--batch", str(B)],
+                           capture_output=True, text=True, timeout=2400)
+        line = [l for l in (r.stdout + r.stderr).splitlines()
+                if l.startswith("VLLM_TPS=")]
+        if not line:
+            raise RuntimeError((r.stdout + r.stderr)[-260:])
+        tps_v = float(line[-1].split("=")[1])
+        ratio = mini_tps / tps_v
+        rep.add(Check("M3-5.vllm", "e2e 吞吐 ≥ 60% vLLM（同卡，分进程分时段）",
+                      ratio >= 0.60,
+                      f"mini {mini_tps:.1f} tok/s / vLLM {tps_v:.1f} tok/s "
+                      f"= {ratio * 100:.1f}%（B={B}, prefill {S_pre} + decode {n_dec}）"))
+    except Exception as e:
+        rep.add(Check("M3-5.vllm", "e2e 吞吐 ≥ 60% vLLM", False,
+                      f"{type(e).__name__}: {str(e).splitlines()[0][:200]}"))
+
+
+def check_longrun(rep: Report, eng, quick: bool, minutes: float):
+    """M3-6：B=8 连续生成，吞吐漂移 < 5%。"""
+    if eng is None:
+        rep.add(Check("M3-6", "长跑稳定性", False, "engine 不可用"))
+        return
+    B = 8
+    S_pre = 512
+    n_dec = 64
+    ids = torch.randint(1000, 20000, (B, S_pre), device="cuda")
+    eng.generate(ids, max_new_tokens=4)
+    torch.cuda.synchronize()
+    deadline = time.time() + minutes * 60
+    samples, rounds = [], 0
+    try:
+        while time.time() < deadline:
+            t0 = time.time()
+            eng.generate(ids, max_new_tokens=n_dec)
+            torch.cuda.synchronize()
+            samples.append(B * n_dec / (time.time() - t0))
+            rounds += 1
+    except Exception as e:
+        rep.add(Check("M3-6", f"长跑稳定性：B={B} 连续生成 {minutes:g} 分钟",
+                      False, f"第 {rounds} 轮出错：{type(e).__name__}: {str(e)[:160]}"))
+        return
+    if len(samples) < 4:
+        rep.add(Check("M3-6", "长跑稳定性", False,
+                      f"样本太少（{len(samples)} 轮），无法判定漂移"))
+        return
+    k = max(1, len(samples) // 4)
+    head = sum(samples[:k]) / k
+    tail = sum(samples[-k:]) / k
+    drift = abs(tail - head) / head
+    ok = drift < 0.05
+    rep.add(Check("M3-6", f"长跑稳定性：B={B} 连续生成 {minutes:g} 分钟，吞吐漂移 < 5%",
+                  ok, f"{rounds} 轮；首 1/4 均值 {head:.1f} tok/s，末 1/4 均值 "
+                      f"{tail:.1f} tok/s，漂移 {drift * 100:.2f}%"
+                      + ("" if minutes >= 30 else
+                         f"（**注意：SPEC 要求 30 分钟，本次只跑了 {minutes:g} 分钟**）")))
 
 
 def check_arch_san_det(rep: Report, quick: bool, skip_san: bool):
@@ -400,12 +627,31 @@ def check_arch_san_det(rep: Report, quick: bool, skip_san: bool):
                                     or r.get("tail", "")[-200:].replace("\n", " "))))
 
 
+def _run_engine_steps(rep: Report, args):
+    eng, tok = check_engine(rep, args.model, args.quick)
+    check_throughput(rep, eng, tok, args.model, args.quick)
+    check_longrun(rep, eng, args.quick, args.longrun)
+    # 释放干净再让 vLLM 上卡——它要预占 85% 显存
+    if eng is not None:
+        eng._plans.clear()
+        eng.kc.d.clear()
+        eng.w.clear()
+        del eng.k_cache, eng.v_cache
+    del eng
+    import gc
+    gc.collect()
+    torch.cuda.empty_cache()
+    check_vllm(rep, args.model, args.quick)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--skip-sanitizer", action="store_true")
     ap.add_argument("--only", default="")
+    ap.add_argument("--longrun", type=float, default=30.0,
+                    help="M3-6 的时长（分钟）；SPEC 要求 30")
     args = ap.parse_args()
 
     rep = Report("M3")
@@ -415,6 +661,7 @@ def main():
         ("kernels", lambda: check_kernels(rep, args.quick)),
         ("e2e", lambda: check_e2e(rep, args.model, args.quick)),
         ("todo", lambda: check_not_done(rep)),
+        ("engine", lambda: _run_engine_steps(rep, args)),
         ("arch", lambda: check_arch_san_det(rep, args.quick, args.skip_sanitizer)),
     ]
     for name, fn in steps:

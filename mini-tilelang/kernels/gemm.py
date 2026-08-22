@@ -139,7 +139,7 @@ SPLITK_CONFIGS = {a: _SPLITK for a in ("sm_89", "sm_90", "sm_120")}
 @mtl.jit(out_idx=[2, 3], configs=SPLITK_CONFIGS)
 def matmul_splitk(M, N, K, block_M=16, block_N=64, block_K=64, num_stages=3,
                   threads=64, num_split=4, dtype="bfloat16",
-                  accum_dtype="float32"):
+                  accum_dtype="float32", trans_B=False):
     """M 很小时（decode 的 GEMV 形态）用 K 方向切分换取更多 block。
 
     动机很直接：M=1、N=2048、K=1536 时，按 N 切出的 block 只有 N/block_N 个——
@@ -150,22 +150,27 @@ def matmul_splitk(M, N, K, block_M=16, block_N=64, block_K=64, num_stages=3,
     「全部 kernel 无 atomics」，浮点原子加的累加序不可复现，会直接破坏该门。
     """
     kslice = (K + num_split - 1) // num_split
+    B_shape = (N, K) if trans_B else (K, N)
+    B_tile = (block_N, block_K) if trans_B else (block_K, block_N)
 
     @T.prim_func
     def main(A: T.Tensor((M, K), dtype),
-             B: T.Tensor((K, N), dtype),
+             B: T.Tensor(B_shape, dtype),
              Cp: T.Tensor((num_split, M, N), accum_dtype),
              C: T.Tensor((M, N), dtype)):
         with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), num_split,
                       threads=threads) as (bx, by, bz):
             A_s = T.alloc_shared((block_M, block_K), dtype)
-            B_s = T.alloc_shared((block_K, block_N), dtype)
+            B_s = T.alloc_shared(B_tile, dtype)
             C_f = T.alloc_fragment((block_M, block_N), accum_dtype)
             T.clear(C_f)
             for k in T.Pipelined(T.ceildiv(kslice, block_K), num_stages=num_stages):
                 T.copy(A[by * block_M, bz * kslice + k * block_K], A_s)
-                T.copy(B[bz * kslice + k * block_K, bx * block_N], B_s)
-                T.gemm(A_s, B_s, C_f)
+                if trans_B:
+                    T.copy(B[bx * block_N, bz * kslice + k * block_K], B_s)
+                else:
+                    T.copy(B[bz * kslice + k * block_K, bx * block_N], B_s)
+                T.gemm(A_s, B_s, C_f, transpose_B=trans_B)
             T.copy(C_f, Cp[bz, by * block_M, bx * block_N])
 
         with T.Kernel(T.ceildiv(N, 256), M, threads=256) as (cx, cy):

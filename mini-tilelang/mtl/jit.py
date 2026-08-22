@@ -285,7 +285,7 @@ class CompiledKernel:
         return self._module
 
     # -- 调用 -------------------------------------------------------------
-    def __call__(self, *args):
+    def __call__(self, *args, out=None):
         import torch
         abi = self.func.abi
         inputs = list(args)
@@ -313,12 +313,18 @@ class CompiledKernel:
                         env.setdefault(dim.name, int(s))
 
         outs = []
-        for i in self.out_idx:
+        given = list(out) if isinstance(out, (list, tuple)) else (
+            [out] if out is not None else [])
+        for n, i in enumerate(self.out_idx):
             p = abi[i]
-            shape = tuple(host_eval(s, env) if not isinstance(s, int) else s
-                          for s in p.shape)
-            t = torch.empty(shape, dtype=getattr(torch, ir.DTYPES[p.dtype]["torch"]),
-                            device="cuda")
+            if n < len(given):
+                t = given[n]                      # 调用方自备缓冲：热路径省一次分配
+            else:
+                shape = tuple(host_eval(s, env) if not isinstance(s, int) else s
+                              for s in p.shape)
+                t = torch.empty(shape,
+                                dtype=getattr(torch, ir.DTYPES[p.dtype]["torch"]),
+                                device="cuda")
             slots[i] = t
             outs.append(t)
 
@@ -339,6 +345,86 @@ class CompiledKernel:
         if len(outs) == 1:
             return outs[0]
         return tuple(outs) if outs else None
+
+    def bind(self, *args, out=None):
+        """把一次调用的全部**主机侧**工作前移，返回一个只做 cuLaunchKernel 的闭包。
+
+        decode 的热路径上每步要发 ~336 次 kernel，实测每次调用有约 39 µs 花在
+        Python 上（参数校验、torch.empty、ctypes 数组构造、grid 求值），而这些
+        GEMV kernel 本身只是个位数 µs——也就是说九成时间在解释器里。张量地址在
+        decode 循环里是固定的（缓冲复用），所以这些工作只需做一次。
+
+        返回 (launch, outputs)。调用 launch() 即发射；outputs 是同一批缓冲，
+        内容原地更新。
+        """
+        import ctypes as _ct
+        import torch
+
+        abi = self.func.abi
+        inputs = list(args)
+        n_in = len(abi) - len(self.out_idx)
+        if len(inputs) != n_in:
+            raise TypeError(f"{self.func.name} 需要 {n_in} 个输入参数，实得 {len(inputs)}")
+
+        env, slots = {}, [None] * len(abi)
+        it = iter(inputs)
+        for i, p in enumerate(abi):
+            if i in self.out_idx:
+                continue
+            v = next(it)
+            if isinstance(p, ir.Var):
+                slots[i] = int(v)
+                env[p.name] = int(v)
+            else:
+                self._check_tensor(p, v)
+                slots[i] = v
+                for dim, sz in zip(p.shape, v.shape):
+                    if isinstance(dim, ir.Var):
+                        env.setdefault(dim.name, int(sz))
+
+        outs = []
+        given = list(out) if isinstance(out, (list, tuple)) else (
+            [out] if out is not None else [])
+        for n, i in enumerate(self.out_idx):
+            p = abi[i]
+            if n < len(given):
+                t = given[n]
+            else:
+                shape = tuple(host_eval(s, env) if not isinstance(s, int) else s
+                              for s in p.shape)
+                t = torch.empty(shape,
+                                dtype=getattr(torch, ir.DTYPES[p.dtype]["torch"]),
+                                device="cuda")
+            slots[i] = t
+            outs.append(t)
+
+        holders, ptrs = [], []
+        for p, v in zip(abi, slots):
+            c = _ct.c_int(int(v)) if isinstance(p, ir.Var) else _ct.c_void_p(v.data_ptr())
+            holders.append(c)
+            ptrs.append(_ct.cast(_ct.pointer(c), _ct.c_void_p))
+        arr = (_ct.c_void_p * len(ptrs))(*ptrs)
+        arr_addr = _ct.addressof(arr)
+
+        mod = self.module
+        drv = mod.drv
+        plan = []
+        for k in self.gen["kernels"]:
+            g = [host_eval(x, env) for x in k["grid"]]
+            while len(g) < 3:
+                g.append(1)
+            plan.append((mod.funcs[k["name"]], tuple(g), k["threads"], k["smem"]))
+        stream = torch.cuda.current_stream().cuda_stream
+
+        def launch():
+            for f, g, th, sm in plan:
+                cuda_check(drv.cuLaunchKernel(f, g[0], g[1], g[2], th, 1, 1,
+                                              sm, stream, arr_addr, 0))
+            return outs
+
+        # holders / arr 必须与闭包同寿命，否则地址悬空
+        launch._keep = (holders, arr, plan, outs)
+        return launch, outs
 
     def _check_tensor(self, p: ir.Buffer, v):
         import torch

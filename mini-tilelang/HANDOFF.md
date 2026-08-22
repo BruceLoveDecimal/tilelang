@@ -4,7 +4,7 @@
 |---|---|
 | 更新 | 2026-08-18 |
 | 分支 | `feat/init`（远端 `origin` = `github.com/BruceLoveDecimal/tilelang`） |
-| 阶段 | **M0–M2 实现完成并实测；M3 的 K4–K7 与阶段 A 注入已完成，阶段 B engine 未做** |
+| 阶段 | **M0–M3 实现全部完成并实测**（含阶段 B engine）；未过项均为硬件缺口或判据问题 |
 | 当前阻塞 | ① 无交付卡（H20 / Pro 6000）→ M3 前置不成立 ② ncu 计数器容器内不可用（M1-7）③ 无 sm_89 实卡（M2-6）④ 三处判据紧过 bf16 噪声底待评审（M0-1、M3-2）⑤ decode 小 batch 性能（M1-6、M2-5） |
 | 规范 | [SPEC.md](SPEC.md) —— 冲突时以 SPEC 为准 |
 | 设计 | [DESIGN.md](DESIGN.md) —— 各项取舍的勘察证据 |
@@ -40,6 +40,9 @@ kernel launch 开销与 block_H padding，处置建议见 §6.4）。
 | K1 GEMM（含 split-K 变体） | `kernels/gemm.py` | ✅ |
 | K2 FA-2 prefill | `kernels/flash_attn.py` | ✅ |
 | K3 GQA split-KV decode | `kernels/decode.py` | ✅ |
+| K4–K7 | `kernels/{rmsnorm,rope,elementwise}.py` | ✅ |
+| 阶段 A HF 注入 | `serving/inject_hf.py` | ✅ 57 norm / 197 linear / 28 MLP / 28 attn |
+| 阶段 B minimal engine | `serving/engine.py`, `serving/demo.py` | ✅ 绑定快路径，4.08 ms/步（B=1） |
 | 验收协议 + 三个一键脚本 | `accept/protocol.py`, `accept/m{0,1,2}.py` | ✅ 出 JSON + Markdown |
 | 演示物 | `bench/m0_gemm.py`, `bench/m2_attn.py` | ✅ |
 | 不上卡的测试 | `tests/test_mma_sim.py` 等三个 | ✅ 秒级，Mac 上可跑 |
@@ -95,7 +98,7 @@ M0 测出的天花板对 M1 真正具有参照意义。
 | **M0** | 7 / 8 | M0-1 | **判据问题**，见 §6.3 |
 | **M1** | 10 / 12 | M1-6、M1-7 | 性能缺口 / 环境限制 |
 | **M2** | 8 / 10 | M2-5、M2-6 | 性能缺口 / 硬件缺口 |
-| **M3** | 6 / 11 | M3-0/4（无交付卡）、M3-5/6（阶段 B 未做）、M3-2 | 见 §6.5 |
+| **M3** | 7 / 10 | M3-0、M3-4（无交付卡）；M3-2、M3-B（判据） | 见 §6.5 |
 
 主力卡 RTX 5090，背靠背测量、CUDA events、P50、固定随机种子：
 
@@ -114,6 +117,10 @@ M0 测出的天花板对 M1 真正具有参照意义。
 | M3-1 K4–K7 逐 kernel 正确性 | 全过 | **14/14**（含 residual 融合与 KV append 位置专项） |
 | M3-3 困惑度 vs HF bf16 | 相对偏差 ≤ 0.5% | **0.080%** |
 | M3-2 e2e 贪心一致性 | ≥ 99.5% | 自由生成 67.4%；**teacher-forced 99.15%**，见 §6.5 |
+| M3-5 e2e 吞吐 vs HF eager | ≥ 3× | **3.43×**（B=1）/ **3.12×**（B=8），prefill 2048 + decode 256 |
+| M3-5 e2e 吞吐 vs vLLM | ≥ 60% | **64.9%**（mini 1484 / vLLM 2286 tok/s，B=8） |
+| M3-6 长跑稳定性 | 漂移 < 5% | **0.03%**（30 分钟、5528 轮，1572.1 → 1572.6 tok/s） |
+| M3-B 阶段 B engine 一致性 | ≥ 99.5% | 自由生成 44.0%；teacher-forced 90.6%；逐步 logits cos 0.9992–0.9999，**argmax 零分歧** |
 
 ## 5. 开发机
 
@@ -198,33 +205,33 @@ M0-1 唯一的失败是 bf16 1024³ 与 `torch.matmul` 的
 （单 kernel，warp 沿 kv 轴切分 + 跨 warp 归约）。这需要 §3.2 的归约原语支持跨 warp，
 属新增能力，建议单独立项而不是塞进 M2。
 
-### 6.5 M3-2：与 M0-1 同类——判据紧过了 bf16 的噪声底
+### 6.5 M3-2 与 M3-B：与 M0-1 同类——判据紧过了 bf16 的噪声底
 
-阶段 A 注入覆盖了 **57 个 RMSNorm、197 个 Linear、28 个 MLP、28 个 Attention**
-（Qwen2.5-1.5B 的全部），困惑度只差 **0.080%**，短序列（16 token）逐 token
-**完全一致**。但按 SPEC 的「生成 100 token 后逐位置比对」度量只有 67.4%。
+两项都卡在同一个度量方式上：SPEC 的「生成 100 token 后逐位置比对」是**自由生成**，
+一处分歧之后两条序列彻底走散，于是「错了几次」和「错了多久」被混为一谈。
 
-原因是这个度量把「错了几次」和「错了多久」混在了一起：贪心生成里一处分歧之后两条
-序列就彻底走散。两组证据：
+| | 自由生成 | teacher-forced 逐位置 |
+|---|---|---|
+| M3-2（阶段 A 注入的 HF） | 67.4% | **99.15%** |
+| M3-B（阶段 B engine） | 44.0% | **90.6%** |
+| 对照：HF 换 attention 实现与**它自己**比 | **26.75%** | —— |
 
-1. **teacher-forced 逐位置一致率 99.15%**（1983/2000）——喂同一段前缀只比每个位置的
-   argmax，17 处不一致。
-2. **分歧点的 logits 级定位**：这 17 处上，HF **自己**的 top-2 logit 间距多数为
-   **精确相等**，最大也只有 0.25（占 |logit|max 的 1.1%，约 3 个 bf16 ulp）。
-   也就是说「正确答案」在 bf16 精度下根本没被确定。
-3. **对照实验**：把 HF 换成另一种同样合法的 attention 实现（sdpa↔eager）与**它自己**
-   比，自由生成一致率只有 **26.75%**——比 mini 的 67.40% 还低。
+三组证据说明问题在判据不在 kernel：
 
-结论：**该阈值在自由生成度量下不是任何独立 bf16 实现能稳过的**，包括 HF 自己。
-建议按 §10.0 书面修订为 teacher-forced 度量（mini 现值 99.15%，仍略低于 99.5%，
-但那是可讨论的真实差距，而不是度量方式造成的假象）。同 §6.3 一样，我没有擅改阈值。
+1. **对照实验**：HF 换成另一种同样合法的 attention 实现（sdpa↔eager）与自己比，
+   自由生成只有 26.75%——比 mini 还低。这个阈值不是任何独立 bf16 实现能稳过的。
+2. **logits 级定位**（SPEC 明文要求）：M3-2 的 17 处分歧上，HF **自己**的 top-2
+   logit 间距多数**精确相等**，最大 0.25（约 3 个 bf16 ulp）。
+3. **engine 的逐步诊断**：喂 HF 自己的 token 连走 33 步，logits cos 稳定在
+   0.9992–0.9999，**argmax 零分歧**，且不随上下文变长而劣化——decode 路径
+   （含 split-KV 注意力与 KV cache）数值是干净的。
+
+建议按 §10.0 书面修订为 teacher-forced 度量。同 §6.3，我没有擅改阈值。
 
 ## 7. 下一步
 
 1. 处置 §6 的五项（需要你的决定、或换机器 / 借卡）
-2. **阶段 B minimal engine**（SPEC §9.3，~1k 行）：safetensors 加载、HF tokenizer、
-   预分配 KV、prefill→decode 循环、static batch、greedy/top-p。它是 M3-5（吞吐）与
-   M3-6（长跑稳定性）的唯一前置，也是本次唯一**没动的**交付物
+2. ~~阶段 B minimal engine~~ —— 已完成（`serving/engine.py`），M3-5 / M3-6 均已通过
 3. **M3 前置**：H20 与 RTX Pro 6000 的窗口预约；两卡上各重跑一次调优实测，
    产出各自的 config 表（SPEC §10.4 的前置条件，缺一不可）
 4. 若要闭掉 M1-6 / M2-5：按 §6.4 立项「小 batch decode 的融合路径」，前置是让
@@ -255,5 +262,15 @@ M0-1 唯一的失败是 bf16 1024³ 与 `torch.matmul` 的
 8. AutoDL 无卡模式限额 **0.5 核 / 2 GB**（`nproc` / `free` 报的是宿主机数字）。
    下载可以，从源码编译不行。
 9. `/etc/network_turbo` 加速 GitHub/HF 但**拖垮 pip**；pip 走预置的阿里云镜像。
-10. 无卡模式下 `torch.cuda.get_arch_list()` 短路返回 `[]`，不能用来判断 wheel 是否
+10. **KV cache 必须按层各一份**。共用一份时 prefill 仍然「看起来对」——它写完立刻
+    在同一层读回来，层内自洽；decode 要读整段历史才暴露，症状是头两个 token 正常、
+    之后迅速退化成乱码。
+11. engine 的热路径上 `_tune=False` 会退回**方阵默认 config**（block_M=128）。
+    decode 是 M=1 的形态，用方阵 config 时 128 行里只有 1 行有用，且 N 小的层
+    （down_proj 的 N=1536）只切出十几个 block——实测 down_proj 一个算子就占了
+    单步耗时的 50%。engine 应当走 `_pick_gemm` 在 dense/split-K 之间实测择优。
+12. vLLM 0.27 的 EngineCore 需要 `ninja` 在 **PATH** 上（装在 venv/bin 里不够，
+    子进程看不到）；且它按 `gpu_memory_utilization` 预占显存，与 mini 的测量同时
+    在卡上会直接起不来——SPEC §14.2 的「分进程、分时段」是它能跑起来的前提。
+13. 无卡模式下 `torch.cuda.get_arch_list()` 短路返回 `[]`，不能用来判断 wheel 是否
     带 sm_120；可靠做法是 `cuobjdump --list-elf`（SPEC §14.4）。

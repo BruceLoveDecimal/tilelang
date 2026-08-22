@@ -91,3 +91,42 @@ def rope_decode(B, S_max, Hq, Hkv, D, threads=256, dtype="bfloat16"):
                 V_cache[bb, pos[bb], h, d] = V[bb, h, d]
 
     return main
+
+
+@mtl.jit(out_idx=[6], configs=CONFIGS)
+def rope_decode_qkv(B, S_max, Hq, Hkv, D, threads=256, dtype="bfloat16"):
+    """decode 形态，直接吃**融合的 QKV 缓冲**。
+
+    q/k/v 三个投影本可以合成一次 GEMM——SPEC §10.2 M1-6 列的形状「qkv 2048×1536」
+    就是融合后的形态。但融合之后 q/k/v 是同一个 (B, 2048) 张量的切片，B>1 时不
+    连续，没法当独立张量传给 kernel。与其为此再拷一次，不如让 rope 自己按编译期
+    偏移去读——反正它本来就是逐元素访问。
+
+    顺带把三次 launch 省成一次：decode 每步要发几百次 kernel，这类省法是实打实的。
+    """
+    half = D // 2
+    QD, KD = Hq * D, Hkv * D
+
+    @T.prim_func
+    def main(QKV: T.Tensor((B, QD + 2 * KD), dtype),
+             cos: T.Tensor((S_max, D), "float32"),
+             sin: T.Tensor((S_max, D), "float32"),
+             pos: T.Tensor((B,), "int32"),
+             K_cache: T.Tensor((B, S_max, Hkv, D), dtype),
+             V_cache: T.Tensor((B, S_max, Hkv, D), dtype),
+             Q_out: T.Tensor((B, Hq, D), dtype)):
+        with T.Kernel(B, threads=threads) as (bb,):
+            for h, d in T.Parallel(Hq, D):
+                sd = T.if_then_else(d < half, d + half, d - half)
+                sg = T.if_then_else(d < half, -1.0, 1.0)
+                Q_out[bb, h, d] = (QKV[bb, h * D + d] * cos[pos[bb], d]
+                                   + QKV[bb, h * D + sd] * sg * sin[pos[bb], d])
+            for h, d in T.Parallel(Hkv, D):
+                sd = T.if_then_else(d < half, d + half, d - half)
+                sg = T.if_then_else(d < half, -1.0, 1.0)
+                K_cache[bb, pos[bb], h, d] = (
+                    QKV[bb, QD + h * D + d] * cos[pos[bb], d]
+                    + QKV[bb, QD + h * D + sd] * sg * sin[pos[bb], d])
+                V_cache[bb, pos[bb], h, d] = QKV[bb, QD + KD + h * D + d]
+
+    return main
