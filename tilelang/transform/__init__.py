@@ -488,3 +488,19 @@ def UnrollLoop():
         The result pass
     """
     return _ffi_api.UnrollLoop()  # type: ignore
+
+
+def LowerLogicalQuery():
+    """Lower shared/fragment tl.any_of and tl.all_of queries.
+
+    Routes converged warp-aligned queries through the common logical ReduceOp
+    infrastructure (enabling warp-vote intrinsics) and falls back to logical
+    element-wise serial scans for shared queries in divergent or non-aligned
+    contexts.
+
+    Returns
+    -------
+    fpass : tvm.transform.Pass
+        The resulting pass.
+    """
+    return _ffi_api.LowerLogicalQuery()  # type: ignore

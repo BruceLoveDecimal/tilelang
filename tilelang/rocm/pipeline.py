@@ -23,6 +23,7 @@ def ROCMPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
 
     if should_force_let_inline():
         mod = tilelang.transform.LetInline()(mod)
+    mod = tilelang.transform.LowerLogicalQuery()(mod)
     mod = tilelang.transform.AddWrapperForSingleBufStore()(mod)
     mod = tilelang.transform.LegalizeNegativeIndex()(mod)
     if should_enable_race_check():

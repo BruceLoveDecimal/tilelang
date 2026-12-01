@@ -18,6 +18,14 @@ using namespace tirx;
 namespace rocm {
 
 struct Reduce : backend::ReduceLowerer<Reduce> {
+  static std::optional<std::string>
+  MakeCodegenReducer(const ReduceOpNode &op, Target, int vsize = 1) {
+    if (op.type->IsLogical() && vsize == 1) {
+      return op.type->IsAll() ? "tl::AllOp" : "tl::AnyOp";
+    }
+    return backend::reduce::MakeCodegenReducer(op, vsize);
+  }
+
   static bool AllReduceNeedsWorkspace(int reducing_threads, int,
                                       Target target) {
     // tl::AllReduce exchanges through shared memory only when the step crosses

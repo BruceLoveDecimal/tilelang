@@ -4,6 +4,7 @@
  */
 
 #include "op/builtin.h"
+#include "op/utils.h"
 #include "support/check.h"
 #include "transform/common/access_ptr_utils.h"
 
@@ -118,35 +119,64 @@ public:
       return StmtExprMutator::VisitExpr_(op);
     }
 
-    ICHECK_EQ(op->args.size(), 2U)
-        << "CPU any_of/all_of expects (access_ptr, extent)";
-    const auto *access = op->args[0].as<CallNode>();
-    ICHECK(access != nullptr && access->op.same_as(tl::access_ptr()))
-        << "CPU any_of/all_of expects a tl.access_ptr source, got "
-        << op->args[0];
-    ICHECK_EQ(access->args.size(), 3U)
-        << "tl.access_ptr expects (BufferLoad, extent, rw_mask)";
+    Buffer buffer;
+    Array<PrimExpr> base_indices;
+    Array<PrimExpr> iter_extents;
+    PrimExpr elems;
 
-    auto visit_expr = [this](const PrimExpr &expr) {
-      return this->VisitExpr(expr);
-    };
-    BufferLoad base_load =
-        detail::VisitAccessPtrBase(access->args[0], visit_expr);
-    Buffer buffer = base_load->buffer;
+    if (op->args.size() == 1U) {
+      BufferRegion region = NormalizeToBufferRegion(VisitExpr(op->args[0]));
+      buffer = region->buffer;
+      int ndim = static_cast<int>(buffer->shape.size());
+      ICHECK_GT(ndim, 0) << "CPU any_of/all_of requires a non-scalar buffer";
+      ICHECK_EQ(ndim, static_cast<int>(region->region.size()))
+          << "CPU any_of/all_of region rank must match buffer rank";
+      ICHECK(buffer->axis_separators.empty())
+          << "CPU any_of/all_of does not support axis separators";
+      ICHECK_EQ(buffer->dtype.lanes(), 1)
+          << "CPU any_of/all_of requires scalar elements";
+      DataType idx_dtype = region->region[0]->extent->dtype;
+      elems = make_const(idx_dtype, 1);
+      for (const Range &r : region->region) {
+        base_indices.push_back(r->min);
+        iter_extents.push_back(r->extent);
+        elems = elems * r->extent;
+      }
+    } else {
+      ICHECK_EQ(op->args.size(), 2U)
+          << "CPU any_of/all_of expects (region) or (access_ptr, extent)";
+      const auto *access = op->args[0].as<CallNode>();
+      ICHECK(access != nullptr && access->op.same_as(tl::access_ptr()))
+          << "CPU any_of/all_of expects a tl.access_ptr source, got "
+          << op->args[0];
+      ICHECK_EQ(access->args.size(), 3U)
+          << "tl.access_ptr expects (BufferLoad, extent, rw_mask)";
+
+      auto visit_expr = [this](const PrimExpr &expr) {
+        return this->VisitExpr(expr);
+      };
+      BufferLoad base_load =
+          detail::VisitAccessPtrBase(access->args[0], visit_expr);
+      buffer = base_load->buffer;
+      int ndim = static_cast<int>(buffer->shape.size());
+      ICHECK_GT(ndim, 0) << "CPU any_of/all_of requires a non-scalar buffer";
+      ICHECK_EQ(ndim, static_cast<int>(base_load->indices.size()))
+          << "CPU any_of/all_of source indices must match buffer rank";
+      ICHECK(IsDenseBuffer(buffer))
+          << "CPU any_of/all_of currently requires a densely packed buffer, "
+             "got explicit non-dense strides "
+          << buffer->strides;
+      ICHECK(buffer->axis_separators.empty())
+          << "CPU any_of/all_of does not support axis separators";
+      ICHECK_EQ(buffer->dtype.lanes(), 1)
+          << "CPU any_of/all_of requires scalar elements";
+
+      base_indices = base_load->indices;
+      iter_extents = buffer->shape;
+      elems = VisitExpr(op->args[1]);
+    }
+
     int ndim = static_cast<int>(buffer->shape.size());
-    ICHECK_GT(ndim, 0) << "CPU any_of/all_of requires a non-scalar buffer";
-    ICHECK_EQ(ndim, static_cast<int>(base_load->indices.size()))
-        << "CPU any_of/all_of source indices must match buffer rank";
-    ICHECK(IsDenseBuffer(buffer))
-        << "CPU any_of/all_of currently requires a densely packed buffer, "
-           "got explicit non-dense strides "
-        << buffer->strides;
-    ICHECK(buffer->axis_separators.empty())
-        << "CPU any_of/all_of does not support axis separators";
-    ICHECK_EQ(buffer->dtype.lanes(), 1)
-        << "CPU any_of/all_of requires scalar elements";
-
-    PrimExpr elems = VisitExpr(op->args[1]);
     ICHECK(elems->dtype.is_int() || elems->dtype.is_uint())
         << "CPU any_of/all_of extent must be an integer, got " << elems->dtype;
 
@@ -168,14 +198,14 @@ public:
     pending_prefix_.push_back(AllocBuffer(index));
     pending_prefix_.push_back(BufferStore(index, make_zero(elems->dtype), {0}));
 
-    Array<PrimExpr> indices = base_load->indices;
+    Array<PrimExpr> indices = base_indices;
     for (int d = ndim - 1; d >= 0; --d) {
       PrimExpr axis_index = BufferLoad(index, {0});
       for (int inner = d + 1; inner < ndim; ++inner) {
-        axis_index = FloorDiv(axis_index, buffer->shape[inner]);
+        axis_index = FloorDiv(axis_index, iter_extents[inner]);
       }
-      axis_index = FloorMod(axis_index, buffer->shape[d]);
-      indices.Set(d, base_load->indices[d] + axis_index);
+      axis_index = FloorMod(axis_index, iter_extents[d]);
+      indices.Set(d, base_indices[d] + axis_index);
     }
 
     PrimExpr value = MakeTruthValue(BufferLoad(buffer, indices));

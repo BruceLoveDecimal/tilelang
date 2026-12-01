@@ -75,6 +75,11 @@ def CUDAPassPipelineBodyPrologue(mod: IRModule, target: Target) -> IRModule:
     if should_force_let_inline():
         # Force-let inline whenever the pass config requests it.
         mod = tilelang.transform.LetInline()(mod)
+    # Lower shared/fragment T.any_of / T.all_of queries into ReduceOp or
+    # logical serial scans before AddWrapperForSingleBufStore so destination
+    # stores do not wrap collective reductions in Parallel(1) and early passes
+    # (VerifyBufferInit, PipelinePlanning, LayoutInference) see explicit regions.
+    mod = tilelang.transform.LowerLogicalQuery()(mod)
     # Add wrapper for single buf store
     mod = tilelang.transform.AddWrapperForSingleBufStore()(mod)
     # Normalize negative indices to canonical non-negative form

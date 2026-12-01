@@ -1,0 +1,682 @@
+/*!
+ * \file lower_logical_query.cc
+ * \brief Lower shared/fragment tl.any_of and tl.all_of queries through the
+ *        common ReduceOp infrastructure when converged, with a logical
+ *        element-wise serial fallback for shared queries in divergent or
+ *        non-warp-aligned contexts.
+ */
+
+#include "op/builtin.h"
+#include "op/utils.h"
+#include "runtime/thread_storage_scope.h"
+#include "support/check.h"
+
+#include <tvm/arith/analyzer.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/cast.h>
+#include <tvm/target/target.h>
+#include <tvm/tirx/builtin.h>
+#include <tvm/tirx/op.h>
+#include <tvm/tirx/stmt_functor.h>
+#include <tvm/tirx/transform.h>
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace tvm {
+namespace tl {
+
+using namespace tirx;
+using namespace ffi;
+
+namespace {
+
+using BufferSet = std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>;
+using VarSet = std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual>;
+
+enum class LogicalQueryKind { kAny, kAll };
+
+std::optional<LogicalQueryKind> MatchLogicalQueryOp(const ObjectRef &op) {
+  if (op.same_as(Op::Get("tl.any_of"))) {
+    return LogicalQueryKind::kAny;
+  }
+  if (op.same_as(Op::Get("tl.all_of"))) {
+    return LogicalQueryKind::kAll;
+  }
+  return std::nullopt;
+}
+
+bool IsPowerOfTwo(int64_t value) {
+  return value > 0 && (value & (value - 1)) == 0;
+}
+
+bool IsSupportedLogicalReduceDType(DataType dtype) {
+  return dtype.is_scalar() &&
+         (dtype.is_bool() || dtype.is_int() || dtype.is_uint() ||
+          dtype.is_float16() || dtype == DataType::Float(32) ||
+          dtype == DataType::Float(64) || dtype.is_bfloat16());
+}
+
+PrimExpr MakeTruthValue(const PrimExpr &value) {
+  if (value->dtype == DataType::Bool()) {
+    return value;
+  }
+  PrimExpr nonzero = value != make_zero(value->dtype);
+  if (value->dtype.is_float() || value->dtype.is_bfloat16()) {
+    return Or(nonzero, Call(DataType::Bool(), builtin::isnan(), {value}));
+  }
+  return nonzero;
+}
+
+PrimExpr MakeRegionCall(const BufferRegion &region, int access_mask) {
+  Array<PrimExpr> mins;
+  Array<PrimExpr> args;
+  mins.reserve(region->region.size());
+  args.reserve(region->region.size() + 2);
+  for (const Range &r : region->region) {
+    mins.push_back(r->min);
+  }
+  args.push_back(BufferLoad(region->buffer, mins));
+  args.push_back(IntImm(DataType::Int(32), access_mask));
+  for (const Range &r : region->region) {
+    args.push_back(r->extent);
+  }
+  return Call(DataType::Handle(), tl::region(), args);
+}
+
+BufferRegion MakeFullRegion(const Buffer &buffer) {
+  Array<Range> ranges;
+  ranges.reserve(buffer->shape.size());
+  for (const PrimExpr &extent : buffer->shape) {
+    ranges.push_back(Range::FromMinExtent(make_zero(extent->dtype), extent));
+  }
+  return BufferRegion(buffer, ranges);
+}
+
+class NonUniformAccessFinder : public ExprVisitor {
+public:
+  NonUniformAccessFinder(const BufferSet &uniform_buffers,
+                         const VarSet &non_uniform_vars)
+      : uniform_buffers_(uniform_buffers),
+        non_uniform_vars_(non_uniform_vars) {}
+
+  bool HasNonUniformAccess(const PrimExpr &expr) {
+    found_ = false;
+    VisitExpr(expr);
+    return found_;
+  }
+
+private:
+  void VisitExpr_(const VarNode *op) final {
+    if (found_) {
+      return;
+    }
+    if (non_uniform_vars_.count(GetRef<Var>(op)) > 0) {
+      found_ = true;
+    }
+  }
+
+  void VisitExpr_(const BufferLoadNode *op) final {
+    if (found_) {
+      return;
+    }
+    Buffer buffer = op->buffer;
+    if (uniform_buffers_.count(buffer) > 0) {
+      ExprVisitor::VisitExpr_(op);
+      return;
+    }
+    runtime::StorageScope scope = runtime::StorageScope::Create(buffer.scope());
+    switch (scope.rank) {
+    case runtime::StorageRank::kGlobal:
+    case runtime::StorageRank::kShared:
+    case runtime::StorageRank::kTexture:
+      ExprVisitor::VisitExpr_(op);
+      return;
+    case runtime::StorageRank::kWarp:
+    case runtime::StorageRank::kLocal:
+    case runtime::StorageRank::kWMMAMatrixA:
+    case runtime::StorageRank::kWMMAMatrixB:
+    case runtime::StorageRank::kWMMAAccumulator:
+    case runtime::StorageRank::kMMAMatrixA:
+    case runtime::StorageRank::kMMAMatrixB:
+    case runtime::StorageRank::kMMAMatrixC:
+    case runtime::StorageRank::kMetalSimdGroup:
+    case runtime::StorageRank::kAMXTMM:
+      found_ = true;
+      return;
+    }
+    // Unknown or newly added storage ranks: assume thread-private.
+    found_ = true;
+  }
+
+  const BufferSet &uniform_buffers_;
+  const VarSet &non_uniform_vars_;
+  bool found_{false};
+};
+
+class LogicalQueryLowerer : public StmtExprMutator {
+public:
+  explicit LogicalQueryLowerer(int64_t warp_size) : warp_size_(warp_size) {}
+
+  static PrimFunc Lower(PrimFunc func, int64_t warp_size) {
+    if (!func.defined() || !func->body.defined()) {
+      return func;
+    }
+    LogicalQueryLowerer lowerer(warp_size);
+    func.CopyOnWrite()->body = lowerer(std::move(func->body));
+    return func;
+  }
+
+private:
+  PrimExpr ExpandBindings(PrimExpr expr) const {
+    if (var_bindings_.empty()) {
+      return expr;
+    }
+    Map<Var, PrimExpr> sub_map;
+    for (const auto &[var, value] : var_bindings_) {
+      sub_map.Set(var, value);
+    }
+    // Expand transitively up to a bounded depth to avoid pathological loops.
+    for (size_t step = 0; step < var_bindings_.size(); ++step) {
+      PrimExpr next = Substitute(expr, sub_map);
+      if (next.same_as(expr)) {
+        break;
+      }
+      expr = std::move(next);
+    }
+    return expr;
+  }
+
+  bool IsBlockUniformExpr(const PrimExpr &raw_expr) const {
+    PrimExpr expr = ExpandBindings(raw_expr);
+    NonUniformAccessFinder finder(uniform_buffers_, non_uniform_vars_);
+    if (finder.HasNonUniformAccess(expr)) {
+      return false;
+    }
+    if (env_threads_.empty()) {
+      return true;
+    }
+
+    Map<Var, PrimExpr> thread_one;
+    Map<Var, PrimExpr> thread_two;
+    arith::Analyzer analyzer;
+    for (const IterVar &thread : env_threads_) {
+      Var one(thread->var->name_hint + "_t1", thread->var->dtype);
+      Var two(thread->var->name_hint + "_t2", thread->var->dtype);
+      thread_one.Set(thread->var, one);
+      thread_two.Set(thread->var, two);
+      analyzer.Bind(one, thread->dom);
+      analyzer.Bind(two, thread->dom);
+    }
+
+    PrimExpr expr_one = Substitute(expr, thread_one);
+    PrimExpr expr_two = Substitute(expr, thread_two);
+    if (expr->dtype == DataType::Bool()) {
+      PrimExpr agree =
+          Or(And(expr_one, expr_two), And(Not(expr_one), Not(expr_two)));
+      return analyzer.CanProve(agree);
+    }
+    return analyzer.CanProveEqual(expr_one, expr_two);
+  }
+
+  bool IsBlockWarpAlignedPowerOfTwo() const {
+    if (warp_size_ <= 0 || env_threads_.empty()) {
+      return false;
+    }
+    int64_t total_threads = 1;
+    arith::Analyzer analyzer;
+    for (const IterVar &thread : env_threads_) {
+      PrimExpr extent = analyzer.Simplify(thread->dom->extent);
+      const auto *imm = extent.as<IntImmNode>();
+      if (imm == nullptr || imm->value <= 0) {
+        return false;
+      }
+      total_threads *= imm->value;
+    }
+    return IsPowerOfTwo(total_threads) && (total_threads % warp_size_ == 0);
+  }
+
+  bool CanUseCollectiveReduce(const BufferRegion &region,
+                              std::string *reason = nullptr) const {
+    if (!is_block_uniform_) {
+      if (reason) {
+        *reason = "call site is inside divergent control flow";
+      }
+      return false;
+    }
+    if (!IsBlockWarpAlignedPowerOfTwo()) {
+      if (reason) {
+        *reason = "CTA thread extent is not a warp-aligned power of two";
+      }
+      return false;
+    }
+    Buffer buffer = region->buffer;
+    if (!IsSupportedLogicalReduceDType(buffer->dtype)) {
+      if (reason) {
+        *reason = "unsupported buffer dtype for collective logical reduction";
+      }
+      return false;
+    }
+
+    arith::Analyzer analyzer;
+    for (size_t i = 0; i < region->region.size(); ++i) {
+      const Range &r = region->region[i];
+      if (!IsBlockUniformExpr(r->min) || !IsBlockUniformExpr(r->extent)) {
+        if (reason) {
+          *reason = "queried region depends on thread index";
+        }
+        return false;
+      }
+      PrimExpr simplified_extent = analyzer.Simplify(r->extent);
+      const auto *imm = simplified_extent.as<IntImmNode>();
+      if (imm == nullptr || imm->value <= 0) {
+        if (reason) {
+          *reason = "queried region extent is not a positive static constant";
+        }
+        return false;
+      }
+      if (IsFragmentBuffer(buffer)) {
+        if (!analyzer.CanProveEqual(r->min, 0) ||
+            !analyzer.CanProveEqual(r->extent, buffer->shape[i])) {
+          if (reason) {
+            *reason = "fragment queries require a full fragment buffer";
+          }
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  void RegisterAllocatedBuffer(const Buffer &buffer) {
+    if (!block_alloc_buffers_.empty()) {
+      block_alloc_buffers_.back().push_back(buffer);
+    } else {
+      pending_prefix_.push_back(AllocBuffer(buffer));
+    }
+  }
+
+  void EmitEvaluationStmt(Stmt stmt) {
+    if (in_while_condition_) {
+      pending_condition_prefix_.push_back(std::move(stmt));
+    } else {
+      pending_prefix_.push_back(std::move(stmt));
+    }
+  }
+
+  PrimExpr EmitCollectiveReduce(const BufferRegion &src_region,
+                                LogicalQueryKind kind) {
+    bool is_any = kind == LogicalQueryKind::kAny;
+    std::string suffix = std::to_string(result_counter_++);
+    std::string reduce_type = is_any ? "any" : "all";
+
+    Buffer out_frag = decl_buffer({Integer(1)}, DataType::Bool(),
+                                  "logical_" + reduce_type + "_out_" + suffix,
+                                  "local.fragment");
+    RegisterAllocatedBuffer(out_frag);
+    uniform_buffers_.insert(out_frag);
+
+    Buffer src_buf = src_region->buffer;
+    PrimExpr reduce_src_region;
+    if (IsSharedBuffer(src_buf)) {
+      Array<PrimExpr> frag_shape;
+      frag_shape.reserve(src_region->region.size());
+      for (const Range &r : src_region->region) {
+        frag_shape.push_back(r->extent);
+      }
+      Buffer in_frag = decl_buffer(
+          frag_shape, src_buf->dtype,
+          src_buf->name + "_logical_" + reduce_type + "_frag_" + suffix,
+          "local.fragment");
+      RegisterAllocatedBuffer(in_frag);
+
+      PrimExpr copy_call = Call(
+          DataType::Handle(), Op::Get("tl.tileop.copy"),
+          {MakeRegionCall(src_region, kAccessRead),
+           MakeRegionCall(MakeFullRegion(in_frag), kAccessWrite)});
+      EmitEvaluationStmt(Evaluate(copy_call));
+      reduce_src_region = MakeRegionCall(MakeFullRegion(in_frag), kAccessRead);
+    } else {
+      reduce_src_region = MakeRegionCall(src_region, kAccessRead);
+    }
+
+    PrimExpr reduce_call = Call(
+        DataType::Handle(), Op::Get("tl.tileop.reduce"),
+        {reduce_src_region,
+         MakeRegionCall(MakeFullRegion(out_frag), kAccessWrite),
+         StringImm(reduce_type), IntImm(DataType::Int(32), -1), Bool(true)});
+    EmitEvaluationStmt(Evaluate(reduce_call));
+
+    return BufferLoad(out_frag, {Integer(0)});
+  }
+
+  PrimExpr EmitLogicalSerialScan(const BufferRegion &src_region,
+                                 LogicalQueryKind kind) {
+    bool is_any = kind == LogicalQueryKind::kAny;
+    std::string suffix = std::to_string(result_counter_++);
+    std::string prefix = is_any ? "logical_any_serial_" : "logical_all_serial_";
+
+    Buffer result =
+        decl_buffer({Integer(1)}, DataType::Bool(), prefix + suffix, "local.var");
+    RegisterAllocatedBuffer(result);
+
+    EmitEvaluationStmt(BufferStore(result, Bool(!is_any), {Integer(0)}));
+
+    int ndim = static_cast<int>(src_region->region.size());
+    Array<Var> loop_vars;
+    Array<PrimExpr> load_indices;
+    loop_vars.reserve(ndim);
+    load_indices.reserve(ndim);
+    for (int d = 0; d < ndim; ++d) {
+      DataType idx_dtype = src_region->region[d]->extent->dtype;
+      Var loop_var("logical_idx_" + suffix + "_" + std::to_string(d), idx_dtype);
+      loop_vars.push_back(loop_var);
+      load_indices.push_back(src_region->region[d]->min + loop_var);
+    }
+
+    PrimExpr truth = MakeTruthValue(BufferLoad(src_region->buffer, load_indices));
+    PrimExpr hit = is_any ? truth : Not(truth);
+    Stmt body = IfThenElse(hit, BufferStore(result, Bool(is_any), {Integer(0)}));
+    for (int d = ndim - 1; d >= 0; --d) {
+      const Range &r = src_region->region[d];
+      body = For(loop_vars[d], make_zero(r->extent->dtype), r->extent,
+                 ForKind::kSerial, body);
+    }
+    EmitEvaluationStmt(body);
+    return BufferLoad(result, {Integer(0)});
+  }
+
+  Stmt VisitStmt(const Stmt &stmt) final {
+    std::vector<Stmt> outer_prefix = std::move(pending_prefix_);
+    pending_prefix_.clear();
+
+    Stmt result = StmtExprMutator::VisitStmt(stmt);
+    if (!pending_prefix_.empty()) {
+      pending_prefix_.push_back(result);
+      result = SeqStmt::Flatten(pending_prefix_);
+    }
+
+    pending_prefix_ = std::move(outer_prefix);
+    return result;
+  }
+
+  Stmt VisitStmt_(const SBlockNode *op) final {
+    block_alloc_buffers_.push_back(op->alloc_buffers);
+    Stmt visited = StmtExprMutator::VisitStmt_(op);
+    Array<Buffer> updated_allocs = std::move(block_alloc_buffers_.back());
+    block_alloc_buffers_.pop_back();
+
+    if (updated_allocs.size() != op->alloc_buffers.size()) {
+      SBlock block = Downcast<SBlock>(visited);
+      block.CopyOnWrite()->alloc_buffers = std::move(updated_allocs);
+      return block;
+    }
+    return visited;
+  }
+
+  Stmt VisitStmt_(const AttrStmtNode *op) final {
+    if (op->attr_key != tirx::attr::thread_extent) {
+      return StmtExprMutator::VisitStmt_(op);
+    }
+    IterVar thread = Downcast<IterVar>(op->node);
+    runtime::ThreadScope scope =
+        runtime::ThreadScope::Create(thread->thread_tag);
+    if (scope.rank != 1) {
+      return StmtExprMutator::VisitStmt_(op);
+    }
+    env_threads_.push_back(thread);
+    Stmt visited = StmtExprMutator::VisitStmt_(op);
+    env_threads_.pop_back();
+    return visited;
+  }
+
+  Stmt VisitStmt_(const BindNode *op) final {
+    PrimExpr value = VisitExpr(op->value);
+    var_bindings_.insert_or_assign(op->var, value);
+    if (!IsBlockUniformExpr(value)) {
+      non_uniform_vars_.insert(op->var);
+    }
+    if (value.same_as(op->value)) {
+      return GetRef<Stmt>(op);
+    }
+    return Bind(op->var, value, op->span);
+  }
+
+  Stmt VisitStmt_(const IfThenElseNode *op) final {
+    PrimExpr condition = VisitExpr(op->condition);
+    bool prev_uniform = is_block_uniform_;
+    is_block_uniform_ = prev_uniform && IsBlockUniformExpr(condition);
+
+    Stmt then_case = VisitStmt(op->then_case);
+    Optional<Stmt> else_case = op->else_case.defined()
+                                   ? Optional<Stmt>(VisitStmt(op->else_case.value()))
+                                   : Optional<Stmt>();
+    is_block_uniform_ = prev_uniform;
+
+    if (condition.same_as(op->condition) && then_case.same_as(op->then_case) &&
+        else_case.same_as(op->else_case)) {
+      return GetRef<Stmt>(op);
+    }
+    return IfThenElse(condition, then_case, else_case, op->span);
+  }
+
+  Stmt VisitStmt_(const ForNode *op) final {
+    PrimExpr min = VisitExpr(op->min);
+    PrimExpr extent = VisitExpr(op->extent);
+    Optional<PrimExpr> step = op->step.defined()
+                                  ? Optional<PrimExpr>(VisitExpr(op->step.value()))
+                                  : Optional<PrimExpr>();
+
+    bool bounds_uniform = IsBlockUniformExpr(min) &&
+                          IsBlockUniformExpr(extent) &&
+                          (!step.defined() || IsBlockUniformExpr(step.value()));
+    bool is_parallel = op->kind == ForKind::kParallel;
+
+    bool prev_uniform = is_block_uniform_;
+    is_block_uniform_ = prev_uniform && bounds_uniform && !is_parallel;
+
+    bool added_non_uniform = false;
+    if (is_parallel || !bounds_uniform) {
+      added_non_uniform = non_uniform_vars_.insert(op->loop_var).second;
+    }
+
+    Stmt body = VisitStmt(op->body);
+
+    if (added_non_uniform) {
+      non_uniform_vars_.erase(op->loop_var);
+    }
+    is_block_uniform_ = prev_uniform;
+
+    if (min.same_as(op->min) && extent.same_as(op->extent) &&
+        step.same_as(op->step) && body.same_as(op->body)) {
+      return GetRef<Stmt>(op);
+    }
+    auto n = CopyOnWrite(op);
+    n->min = std::move(min);
+    n->extent = std::move(extent);
+    n->step = std::move(step);
+    n->body = std::move(body);
+    return Stmt(n);
+  }
+
+  Stmt VisitStmt_(const WhileNode *op) final {
+    bool prev_in_while = in_while_condition_;
+    std::vector<Stmt> prev_cond_prefix = std::move(pending_condition_prefix_);
+    pending_condition_prefix_.clear();
+
+    in_while_condition_ = true;
+    PrimExpr condition = VisitExpr(op->condition);
+    in_while_condition_ = prev_in_while;
+
+    std::vector<Stmt> condition_prefix = std::move(pending_condition_prefix_);
+    pending_condition_prefix_ = std::move(prev_cond_prefix);
+
+    bool prev_uniform = is_block_uniform_;
+    is_block_uniform_ = prev_uniform && IsBlockUniformExpr(condition);
+    Stmt body = VisitStmt(op->body);
+    is_block_uniform_ = prev_uniform;
+
+    if (condition_prefix.empty()) {
+      if (condition.same_as(op->condition) && body.same_as(op->body)) {
+        return GetRef<Stmt>(op);
+      }
+      return While(condition, body, op->span);
+    }
+
+    condition_prefix.push_back(IfThenElse(
+        Not(condition),
+        Evaluate(Call(DataType::Void(), builtin::break_loop(), {}))));
+    condition_prefix.push_back(body);
+    return While(Bool(true), SeqStmt::Flatten(condition_prefix), op->span);
+  }
+
+  PrimExpr VisitExpr_(const LetNode *op) final {
+    PrimExpr value = VisitExpr(op->value);
+    auto prev_binding = var_bindings_.find(op->var);
+    std::optional<PrimExpr> saved_binding;
+    if (prev_binding != var_bindings_.end()) {
+      saved_binding = prev_binding->second;
+    }
+    bool had_non_uniform = non_uniform_vars_.count(op->var) > 0;
+
+    var_bindings_.insert_or_assign(op->var, value);
+    if (!IsBlockUniformExpr(value)) {
+      non_uniform_vars_.insert(op->var);
+    }
+    PrimExpr body = VisitExpr(op->body);
+
+    if (saved_binding.has_value()) {
+      var_bindings_.insert_or_assign(op->var, saved_binding.value());
+    } else {
+      var_bindings_.erase(op->var);
+    }
+    if (!had_non_uniform) {
+      non_uniform_vars_.erase(op->var);
+    }
+
+    if (value.same_as(op->value) && body.same_as(op->body)) {
+      return GetRef<PrimExpr>(op);
+    }
+    return Let(op->var, value, body, op->span);
+  }
+
+  PrimExpr VisitExpr_(const CallNode *op) final {
+    if (op->op.same_as(builtin::if_then_else()) && op->args.size() == 3U) {
+      PrimExpr cond = VisitExpr(op->args[0]);
+      bool prev_uniform = is_block_uniform_;
+      is_block_uniform_ = prev_uniform && IsBlockUniformExpr(cond);
+      PrimExpr true_val = VisitExpr(op->args[1]);
+      PrimExpr false_val = VisitExpr(op->args[2]);
+      is_block_uniform_ = prev_uniform;
+      if (cond.same_as(op->args[0]) && true_val.same_as(op->args[1]) &&
+          false_val.same_as(op->args[2])) {
+        return GetRef<PrimExpr>(op);
+      }
+      return Call(op->dtype, op->op, {cond, true_val, false_val}, op->span);
+    }
+
+    std::optional<LogicalQueryKind> kind = MatchLogicalQueryOp(op->op);
+    if (!kind.has_value() || op->args.size() != 1U) {
+      return StmtExprMutator::VisitExpr_(op);
+    }
+
+    PrimExpr region_arg = VisitExpr(op->args[0]);
+    BufferRegion src_region = NormalizeToBufferRegion(region_arg);
+    Buffer src_buf = src_region->buffer;
+    ICHECK(IsSharedBuffer(src_buf) || IsFragmentBuffer(src_buf))
+        << "LowerLogicalQuery expects a shared or fragment region, got scope "
+        << src_buf.scope();
+
+    arith::Analyzer analyzer;
+    for (const Range &r : src_region->region) {
+      if (analyzer.CanProve(r->extent == 0)) {
+        return Bool(kind.value() == LogicalQueryKind::kAll);
+      }
+    }
+
+    std::string reason;
+    if (CanUseCollectiveReduce(src_region, &reason)) {
+      return EmitCollectiveReduce(src_region, kind.value());
+    }
+
+    if (IsSharedBuffer(src_buf)) {
+      return EmitLogicalSerialScan(src_region, kind.value());
+    }
+
+    const char *op_name =
+        kind.value() == LogicalQueryKind::kAny ? "T.any_of" : "T.all_of";
+    LOG(FATAL) << op_name << " on distributed fragment buffer `"
+               << src_buf->name << "` requires collective reduction, which is "
+               << "unavailable here (" << reason << ").";
+    return PrimExpr();
+  }
+
+  int64_t warp_size_{32};
+  bool is_block_uniform_{true};
+  bool in_while_condition_{false};
+  int result_counter_{0};
+  std::vector<IterVar> env_threads_;
+  std::vector<Array<Buffer>> block_alloc_buffers_;
+  std::vector<Stmt> pending_prefix_;
+  std::vector<Stmt> pending_condition_prefix_;
+  std::unordered_map<Var, PrimExpr, ObjectPtrHash, ObjectPtrEqual>
+      var_bindings_;
+  VarSet non_uniform_vars_;
+  BufferSet uniform_buffers_;
+};
+
+int64_t ResolveTargetWarpSize(const PrimFunc &func) {
+  auto target_opt = func->GetAttr<Target>(tvm::attr::kTarget);
+  if (!target_opt.defined()) {
+    return 32;
+  }
+  Target target = target_opt.value();
+  if (target->kind->name == "rocm") {
+    if (auto mcpu_opt = target->GetAttr<String>("mcpu")) {
+      std::string mcpu = mcpu_opt.value();
+      if (mcpu.rfind("gfx10", 0) == 0 || mcpu.rfind("gfx11", 0) == 0 ||
+          mcpu.rfind("gfx12", 0) == 0) {
+        return 32;
+      }
+      if (mcpu.rfind("gfx9", 0) == 0) {
+        return 64;
+      }
+    }
+  }
+  if (auto warp_size_attr = target->GetAttr<Integer>("thread_warp_size")) {
+    return warp_size_attr.value()->value;
+  }
+  if (target->kind->name == "cuda") {
+    return 32;
+  }
+  return 0;
+}
+
+} // namespace
+
+namespace transform {
+
+tvm::transform::Pass LowerLogicalQuery() {
+  auto pass_func = [](PrimFunc f, const IRModule &m,
+                      const tvm::transform::PassContext &ctx) -> PrimFunc {
+    int64_t warp_size = ResolveTargetWarpSize(f);
+    return LogicalQueryLowerer::Lower(std::move(f), warp_size);
+  };
+  return tirx::transform::CreatePrimFuncPass(pass_func, 0,
+                                             "tl.LowerLogicalQuery", {});
+}
+
+TVM_FFI_STATIC_INIT_BLOCK() {
+  namespace refl = reflection;
+  refl::GlobalDef().def("tl.transform.LowerLogicalQuery", LowerLogicalQuery);
+}
+
+} // namespace transform
+
+} // namespace tl
+} // namespace tvm

@@ -240,15 +240,6 @@ Fragment ReduceOpNode::NormalizeSourceLayoutForReduction(
   }
   return Downcast<Fragment>(layout->Reshape({extent}, analyzer));
 }
-
-static Array<PrimExpr> InputPlaceholders(size_t n) {
-  Array<PrimExpr> result;
-  result.reserve(n);
-  for (size_t i = 0; i < n; ++i) {
-    result.push_back(InputPlaceholder(i));
-  }
-  return result;
-}
 /**
  * @brief Lower the Reduce operator to a TIR statement.
  *

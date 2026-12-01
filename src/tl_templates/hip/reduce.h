@@ -40,6 +40,26 @@ struct BitXorOp {
   }
 };
 
+struct AnyOp {
+  template <typename T> TL_DEVICE T operator()(T const &x, T const &y) {
+    return static_cast<T>(static_cast<bool>(x) || static_cast<bool>(y));
+  }
+
+  template <typename T> static TL_DEVICE T warp_reduce(T x) {
+    return static_cast<T>(__any(x != static_cast<T>(0)) != 0);
+  }
+};
+
+struct AllOp {
+  template <typename T> TL_DEVICE T operator()(T const &x, T const &y) {
+    return static_cast<T>(static_cast<bool>(x) && static_cast<bool>(y));
+  }
+
+  template <typename T> static TL_DEVICE T warp_reduce(T x) {
+    return static_cast<T>(__all(x != static_cast<T>(0)) != 0);
+  }
+};
+
 template <class Reducer, int Threads, bool UseAbs, bool NeedAccumulate>
 struct SharedReduceWarp {
   template <typename T>
@@ -99,6 +119,14 @@ struct AllReduce {
     constexpr int offset = threads / 2;
     const int warpSize = __builtin_amdgcn_wavefrontsize();
 
+    if constexpr ((std::is_same_v<Reducer, AllOp> ||
+                   std::is_same_v<Reducer, AnyOp>) &&
+                  scale == 1) {
+      if (threads == warpSize && thread_offset % warpSize == 0) {
+        return Reducer::warp_reduce(x);
+      }
+    }
+
     if (offset >= warpSize) {
       __syncthreads();
       red_buf[threadIdx.x] = x;
@@ -120,6 +148,18 @@ struct AllReduce {
   static __device__ void run_batch(T *x, T *red_buf = nullptr) {
     constexpr int offset = threads / 2;
     const int warpSize = __builtin_amdgcn_wavefrontsize();
+
+    if constexpr ((std::is_same_v<Reducer, AllOp> ||
+                   std::is_same_v<Reducer, AnyOp>) &&
+                  scale == 1) {
+      if (threads == warpSize && thread_offset % warpSize == 0) {
+#pragma unroll
+        for (int i = 0; i < batch_size; i++) {
+          x[i] = Reducer::warp_reduce(x[i]);
+        }
+        return;
+      }
+    }
 
     if (offset >= warpSize) {
       __syncthreads();
