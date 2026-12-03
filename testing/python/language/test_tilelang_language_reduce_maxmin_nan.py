@@ -3,7 +3,9 @@ reduce_absmax for float16 and bfloat16 buffers (CUDA only)."""
 
 import math
 
+import pytest
 import torch
+from tilelang import tvm
 
 import tilelang
 import tilelang.testing
@@ -174,6 +176,35 @@ def test_reduce_absmax_clear_false_nan_propagate():
         k_default = _compile(_make_reduce_clear_false_kernel(T.reduce_absmax, length, tl_dtype, nan_propagate=False))
         out = k_default(a)
         assert not math.isnan(out.float().item())
+
+
+@pytest.mark.parametrize("reduce_fn", [T.reduce_max, T.reduce_min, T.reduce_absmax])
+@pytest.mark.parametrize("scope", ["local.fragment", "shared", "local"])
+@pytest.mark.parametrize("dtype", ["float32", "float64", "int32"])
+def test_reduce_nan_propagate_rejects_non_half_output(reduce_fn, scope, dtype):
+    # The ReduceOp constructor validates eagerly from the language API, so the
+    # dtype contract is enforced before any lowering pass runs.
+    src = tvm.tirx.decl_buffer((4, 64), dtype, scope=scope)
+    dst = tvm.tirx.decl_buffer((4,), dtype, scope=scope)
+    with pytest.raises(ValueError, match=f"nan_propagate=True requires float16 or bfloat16 output, got {dtype}"):
+        reduce_fn(src, dst, dim=1, nan_propagate=True)
+
+
+@pytest.mark.parametrize("reduce_fn", [T.reduce_max, T.reduce_min, T.reduce_absmax])
+@pytest.mark.parametrize("dtype", [T.float16, T.bfloat16])
+@pytest.mark.parametrize("clear", [False, True])
+def test_reduce_nan_propagate_accepts_half_output(reduce_fn, dtype, clear):
+    @T.prim_func
+    def kernel(a: T.Tensor((4, 64), dtype), out: T.Tensor((4,), dtype)):
+        with T.Kernel(1, threads=32):
+            values = T.alloc_local((4, 64), dtype)
+            result = T.alloc_local((4,), dtype)
+            T.copy(a, values)
+            T.fill(result, 0)
+            reduce_fn(values, result, clear=clear, nan_propagate=True)
+            T.copy(result, out)
+
+    assert kernel is not None
 
 
 if __name__ == "__main__":
