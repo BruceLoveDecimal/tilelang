@@ -410,6 +410,11 @@ private:
     return BufferLoad(result, {Integer(0)});
   }
 
+  // Elements scanned per early-exit check in the serial fallback. Each chunk
+  // is unrolled and branch-free so the loads vectorize; the done-check runs
+  // once per chunk.
+  static constexpr int64_t kSerialScanChunk = 16;
+
   PrimExpr EmitLogicalSerialScan(const BufferRegion &src_region,
                                  LogicalQueryKind kind) {
     bool is_any = kind == LogicalQueryKind::kAny;
@@ -423,26 +428,77 @@ private:
     EmitEvaluationStmt(BufferStore(result, Bool(!is_any), {Integer(0)}));
 
     int ndim = static_cast<int>(src_region->region.size());
-    Array<Var> loop_vars;
-    Array<PrimExpr> load_indices;
-    loop_vars.reserve(ndim);
-    load_indices.reserve(ndim);
+    DataType idx_dtype = src_region->region[0]->extent->dtype;
+    for (int d = 1; d < ndim; ++d) {
+      if (src_region->region[d]->extent->dtype.bits() > idx_dtype.bits()) {
+        idx_dtype = src_region->region[d]->extent->dtype;
+      }
+    }
+    arith::Analyzer analyzer;
+    PrimExpr total = make_const(idx_dtype, 1);
     for (int d = 0; d < ndim; ++d) {
-      DataType idx_dtype = src_region->region[d]->extent->dtype;
-      Var loop_var("logical_idx_" + suffix + "_" + std::to_string(d), idx_dtype);
-      loop_vars.push_back(loop_var);
-      load_indices.push_back(src_region->region[d]->min + loop_var);
+      total = analyzer.Simplify(
+          total * cast(idx_dtype, src_region->region[d]->extent));
     }
 
-    PrimExpr truth = MakeTruthValue(BufferLoad(src_region->buffer, load_indices));
-    PrimExpr hit = is_any ? truth : Not(truth);
-    Stmt body = IfThenElse(hit, BufferStore(result, Bool(is_any), {Integer(0)}));
-    for (int d = ndim - 1; d >= 0; --d) {
-      const Range &r = src_region->region[d];
-      body = For(loop_vars[d], make_zero(r->extent->dtype), r->extent,
-                 ForKind::kSerial, body);
+    // Load the element at row-major linear offset `linear` of the region.
+    auto make_hit = [&](PrimExpr linear) {
+      Array<PrimExpr> indices;
+      indices.resize(ndim);
+      for (int d = ndim - 1; d >= 0; --d) {
+        const Range &r = src_region->region[d];
+        PrimExpr extent = cast(idx_dtype, r->extent);
+        PrimExpr local = d == 0 ? linear : floormod(linear, extent);
+        indices.Set(d, r->min + cast(r->min->dtype, local));
+        if (d > 0)
+          linear = floordiv(linear, extent);
+      }
+      PrimExpr truth = MakeTruthValue(BufferLoad(src_region->buffer, indices));
+      return is_any ? truth : Not(truth);
+    };
+    auto make_set = [&]() {
+      return BufferStore(result, Bool(is_any), {Integer(0)});
+    };
+
+    const auto *total_imm = total.as<IntImmNode>();
+    if (total_imm && total_imm->value <= kSerialScanChunk) {
+      // Small region: one unrolled pass, no early-exit bookkeeping.
+      Var i("logical_idx_" + suffix, idx_dtype);
+      EmitEvaluationStmt(For(i, make_zero(idx_dtype), total, ForKind::kUnrolled,
+                             IfThenElse(make_hit(i), make_set())));
+      return BufferLoad(result, {Integer(0)});
     }
-    EmitEvaluationStmt(body);
+
+    // TIR has no `break`, so scan in fixed-size chunks and stop between
+    // chunks once the decisive element has been seen. Without this, a
+    // divergent query whose decisive element comes first reads the whole
+    // region, where the tl::Any/tl::All loop it replaces returns at once.
+    PrimExpr chunk_size = make_const(idx_dtype, kSerialScanChunk);
+    PrimExpr num_chunks = analyzer.Simplify(floordiv(
+        total + make_const(idx_dtype, kSerialScanChunk - 1), chunk_size));
+    bool needs_tail_guard =
+        !total_imm || total_imm->value % kSerialScanChunk != 0;
+
+    Buffer chunk = decl_buffer({Integer(1)}, idx_dtype,
+                               prefix + "chunk_" + suffix, "local.var");
+    RegisterAllocatedBuffer(chunk);
+    EmitEvaluationStmt(BufferStore(chunk, make_zero(idx_dtype), {Integer(0)}));
+    PrimExpr chunk_idx = BufferLoad(chunk, {Integer(0)});
+
+    Var j("logical_idx_" + suffix, idx_dtype);
+    PrimExpr linear = chunk_idx * chunk_size + j;
+    Stmt scan = IfThenElse(make_hit(linear), make_set());
+    if (needs_tail_guard)
+      scan = IfThenElse(linear < total, scan);
+    Stmt body = SeqStmt({For(j, make_zero(idx_dtype), chunk_size,
+                             ForKind::kUnrolled, scan),
+                         BufferStore(chunk,
+                                     chunk_idx + make_const(idx_dtype, 1),
+                                     {Integer(0)})});
+    PrimExpr not_done = BufferLoad(result, {Integer(0)});
+    if (is_any)
+      not_done = Not(not_done);
+    EmitEvaluationStmt(While(And(chunk_idx < num_chunks, not_done), body));
     return BufferLoad(result, {Integer(0)});
   }
 

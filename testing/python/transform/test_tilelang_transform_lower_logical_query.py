@@ -131,6 +131,25 @@ def test_ir_divergent_if_shared_query_falls_back_to_serial_scan(op):
 
 
 @pytest.mark.parametrize("op", ["any_of", "all_of"])
+@pytest.mark.parametrize("extent,chunked", [(16, False), (64, True)])
+def test_ir_serial_scan_exits_early_between_chunks(op, extent, chunked):
+    @T.prim_func
+    def kernel(A: T.Tensor((extent,), "bool"), Out: T.Tensor((1,), "bool")):
+        with T.Kernel(1, threads=128):
+            tx = T.get_thread_binding(0)
+            shared = T.alloc_shared((extent,), "bool")
+            T.copy(A, shared)
+            if tx == 0:
+                Out[0] = _logical_op(op, shared)
+
+    ir_str = _run_lower_logical_query(kernel)
+    assert "T.unroll(" in ir_str
+    # Regions larger than one chunk stop scanning once the result is decided.
+    assert ("while " in ir_str) == chunked, ir_str
+    assert ("_chunk_" in ir_str) == chunked, ir_str
+
+
+@pytest.mark.parametrize("op", ["any_of", "all_of"])
 def test_ir_divergent_bind_alias_falls_back_to_serial_scan(op):
     @T.prim_func
     def kernel(A: T.Tensor((64,), "bool"), Out: T.Tensor((1,), "bool")):
@@ -366,6 +385,38 @@ def test_cuda_partial_warp_70_elements_index_20(op):
         expected = torch.zeros(48, dtype=torch.bool, device="cuda")
     out = compiled(data)
     torch.testing.assert_close(out, expected)
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("op", ["any_of", "all_of"])
+def test_cuda_divergent_chunked_scan_positions(op):
+    # 2-D region of 5 x 23 = 115 elements: 8 chunks of 16 with a 3-element tail,
+    # and chunks that straddle rows. Every decisive position must be found.
+    rows, cols = 5, 23
+
+    @T.prim_func
+    def kernel(A: T.Tensor((8, cols), "int32"), Out: T.Tensor((128,), "bool")):
+        with T.Kernel(1, threads=128):
+            tx = T.get_thread_binding(0)
+            shared = T.alloc_shared((8, cols), "int32")
+            T.copy(A, shared)
+            Out[tx] = False
+            if tx % 2 == 0:
+                Out[tx] = _logical_op(op, shared[2 : 2 + rows, :])
+
+    compiled = tilelang.compile(kernel, out_idx=-1, target="cuda")
+    assert "tl::AllReduce<" not in compiled.get_kernel_source()
+    even = torch.arange(128, device="cuda") % 2 == 0
+    base, decisive = (0, 7) if op == "any_of" else (7, 0)
+    # Values outside the queried rows are decisive too, so leaks are caught.
+    data = torch.full((8, cols), decisive, dtype=torch.int32, device="cuda")
+    data[2 : 2 + rows] = base
+    expected_none = op == "all_of"
+    assert torch.equal(compiled(data), even & expected_none)
+    for pos in [0, 15, 16, 22, 23, 47, 111, 112, 114]:
+        d = data.clone()
+        d[2 + pos // cols, pos % cols] = decisive
+        assert torch.equal(compiled(d), even & (not expected_none)), pos
 
 
 @tilelang.testing.requires_cuda
