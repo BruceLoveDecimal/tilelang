@@ -227,6 +227,96 @@ def test_ir_swizzled_shared_row_query_uses_collective_reduce(op):
     assert _expected_reduce_kind(op) in ir_str
 
 
+def _is_guarded_by(ir_str: str, marker: str, guard_text: str) -> bool:
+    """Whether the first line containing ``marker`` is nested in an ``if``
+    whose condition contains ``guard_text``."""
+    lines = ir_str.splitlines()
+    idx = next(i for i, line in enumerate(lines) if marker in line)
+    indent = len(lines[idx]) - len(lines[idx].lstrip())
+    for line in reversed(lines[:idx]):
+        stripped = line.strip()
+        line_indent = len(line) - len(line.lstrip())
+        if not stripped or line_indent >= indent:
+            continue
+        if stripped.startswith("if ") and guard_text in stripped:
+            return True
+        indent = line_indent
+    return False
+
+
+@pytest.mark.parametrize("op", ["any_of", "all_of"])
+@pytest.mark.parametrize("form", ["if_then_else", "and"])
+def test_ir_uniform_guarded_query_keeps_guard(op, form):
+    # S[n, :] is only in bounds when n < 4: the hoisted copy/reduce must stay
+    # under that (block-uniform) guard instead of running unconditionally.
+    @T.prim_func
+    def kernel(A: T.Tensor((4, 8), "int32"), n: T.int32, Out: T.Tensor((1,), "bool")):
+        with T.Kernel(1, threads=128):
+            shared = T.alloc_shared((4, 8), "int32")
+            T.copy(A, shared)
+            if form == "if_then_else":
+                Out[0] = T.if_then_else(n < 4, _logical_op(op, shared[n, 0:8]), False)
+            else:
+                Out[0] = n < 4 and _logical_op(op, shared[n, 0:8])
+
+    ir_str = _run_lower_logical_query(kernel)
+    assert "T.reduce(" in ir_str
+    assert _is_guarded_by(ir_str, "T.reduce(", "n < 4")
+    # The hoisted staging copy reads S[n, :]; the A -> S copy above is unguarded.
+    assert _is_guarded_by(ir_str, "T.copy(T.region(shared[n", "n < 4")
+
+
+@pytest.mark.parametrize("op", ["any_of", "all_of"])
+@pytest.mark.parametrize("form", ["if_then_else", "or"])
+def test_ir_divergent_guarded_query_keeps_guard_on_serial_scan(op, form):
+    @T.prim_func
+    def kernel(A: T.Tensor((4, 8), "int32"), n: T.int32, Out: T.Tensor((128,), "bool")):
+        with T.Kernel(1, threads=128):
+            tx = T.get_thread_binding(0)
+            shared = T.alloc_shared((4, 8), "int32")
+            T.copy(A, shared)
+            if form == "if_then_else":
+                Out[tx] = T.if_then_else(tx < n, _logical_op(op, shared[n, 0:8]), False)
+            else:
+                Out[tx] = tx >= n or _logical_op(op, shared[n, 0:8])
+
+    ir_str = _run_lower_logical_query(kernel)
+    assert "T.reduce(" not in ir_str
+    assert "logical_idx_" in ir_str
+    guard = "tx < n" if form == "if_then_else" else "not tx >= n"
+    assert _is_guarded_by(ir_str, "logical_idx_", guard), ir_str
+
+
+@pytest.mark.parametrize("op", ["any_of", "all_of"])
+def test_ir_in_bounds_query_under_divergent_guard_stays_collective(op):
+    # A full fragment query cannot fault, so it is evaluated speculatively and
+    # stays a converged collective even under a lane-dependent condition.
+    @T.prim_func
+    def kernel(A: T.Tensor((128,), "int32"), Out: T.Tensor((1,), "bool")):
+        with T.Kernel(1, threads=128):
+            tx = T.get_thread_binding(0)
+            frag = T.alloc_fragment((128,), "int32")
+            T.copy(A, frag)
+            if tx == 0:
+                Out[0] = T.if_then_else(tx == 0, _logical_op(op, frag), False)
+
+    with pytest.raises(Exception, match="collective reduction"):
+        # The enclosing IfThenElse statement is still divergent.
+        _run_lower_logical_query(kernel)
+
+    @T.prim_func
+    def kernel_expr_only(A: T.Tensor((128,), "int32"), Out: T.Tensor((128,), "bool")):
+        with T.Kernel(1, threads=128):
+            tx = T.get_thread_binding(0)
+            frag = T.alloc_fragment((128,), "int32")
+            T.copy(A, frag)
+            Out[tx] = tx == 0 and _logical_op(op, frag)
+
+    ir_str = _run_lower_logical_query(kernel_expr_only)
+    assert "T.reduce(" in ir_str
+    assert not _is_guarded_by(ir_str, "T.reduce(", "tx == 0")
+
+
 # ---------------------------------------------------------------------------
 # End-to-end CUDA codegen & GPU runtime tests
 # ---------------------------------------------------------------------------

@@ -243,7 +243,7 @@ private:
 
   bool CanUseCollectiveReduce(const BufferRegion &region,
                               std::string *reason = nullptr) const {
-    if (!is_block_uniform_) {
+    if (!is_block_uniform_ || !expr_uniform_) {
       if (reason) {
         *reason = "call site is inside divergent control flow";
       }
@@ -293,6 +293,22 @@ private:
     return true;
   }
 
+  static bool IsRegionProvablyInBounds(const BufferRegion &region,
+                                       arith::Analyzer *analyzer) {
+    const Buffer &buffer = region->buffer;
+    if (buffer->shape.size() != region->region.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < region->region.size(); ++i) {
+      const Range &r = region->region[i];
+      if (!analyzer->CanProve(r->min >= 0) ||
+          !analyzer->CanProve(r->min + r->extent <= buffer->shape[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   void RegisterAllocatedBuffer(const Buffer &buffer) {
     if (!block_alloc_buffers_.empty()) {
       block_alloc_buffers_.back().push_back(buffer);
@@ -301,7 +317,32 @@ private:
     }
   }
 
+  // Hoisted statements run before the statement that contains the query, so
+  // they must not escape the expression context the query was evaluated in:
+  // re-bind enclosing expression-level Let variables and keep the
+  // short-circuit/conditional guards (if_then_else, &&, ||) that decided
+  // whether the query is evaluated at all. Without the guard, a query such as
+  // `T.if_then_else(i < n, T.any_of(S[i, 0:8]), False)` would read S[i, ...]
+  // even when i is out of range.
+  Stmt WrapInExprContext(Stmt stmt) const {
+    if (!expr_guards_.empty()) {
+      PrimExpr guard = expr_guards_.front();
+      for (size_t i = 1; i < expr_guards_.size(); ++i) {
+        guard = And(guard, expr_guards_[i]);
+      }
+      stmt = IfThenElse(guard, stmt);
+    }
+    // Innermost binding first: an inner Let value may refer to outer vars.
+    for (auto it = expr_lets_.rbegin(); it != expr_lets_.rend(); ++it) {
+      Map<Var, PrimExpr> vmap;
+      vmap.Set(it->first, it->second);
+      stmt = Substitute(stmt, vmap);
+    }
+    return stmt;
+  }
+
   void EmitEvaluationStmt(Stmt stmt) {
+    stmt = WrapInExprContext(std::move(stmt));
     if (in_while_condition_) {
       pending_condition_prefix_.push_back(std::move(stmt));
     } else {
@@ -548,7 +589,9 @@ private:
     if (!IsBlockUniformExpr(value)) {
       non_uniform_vars_.insert(op->var);
     }
+    expr_lets_.emplace_back(op->var, value);
     PrimExpr body = VisitExpr(op->body);
+    expr_lets_.pop_back();
 
     if (saved_binding.has_value()) {
       var_bindings_.insert_or_assign(op->var, saved_binding.value());
@@ -565,14 +608,51 @@ private:
     return Let(op->var, value, body, op->span);
   }
 
+  PrimExpr VisitGuarded(const PrimExpr &expr, PrimExpr guard) {
+    expr_guards_.push_back(std::move(guard));
+    PrimExpr result = VisitExpr(expr);
+    expr_guards_.pop_back();
+    return result;
+  }
+
+  // `a && b` and `a || b` short-circuit in device code: b only runs when a
+  // is true (resp. false). Treat b like an if_then_else branch, both for
+  // guarding hoisted statements and for convergence of collective lowering.
+  std::pair<PrimExpr, PrimExpr> VisitShortCircuit(const PrimExpr &lhs,
+                                                  const PrimExpr &rhs,
+                                                  bool is_and) {
+    PrimExpr a = VisitExpr(lhs);
+    bool prev_uniform = expr_uniform_;
+    expr_uniform_ = prev_uniform && IsBlockUniformExpr(a);
+    PrimExpr b = VisitGuarded(rhs, is_and ? a : Not(a));
+    expr_uniform_ = prev_uniform;
+    return {a, b};
+  }
+
+  PrimExpr VisitExpr_(const AndNode *op) final {
+    auto [a, b] = VisitShortCircuit(op->a, op->b, /*is_and=*/true);
+    if (a.same_as(op->a) && b.same_as(op->b)) {
+      return GetRef<PrimExpr>(op);
+    }
+    return And(a, b, op->span);
+  }
+
+  PrimExpr VisitExpr_(const OrNode *op) final {
+    auto [a, b] = VisitShortCircuit(op->a, op->b, /*is_and=*/false);
+    if (a.same_as(op->a) && b.same_as(op->b)) {
+      return GetRef<PrimExpr>(op);
+    }
+    return Or(a, b, op->span);
+  }
+
   PrimExpr VisitExpr_(const CallNode *op) final {
     if (op->op.same_as(builtin::if_then_else()) && op->args.size() == 3U) {
       PrimExpr cond = VisitExpr(op->args[0]);
-      bool prev_uniform = is_block_uniform_;
-      is_block_uniform_ = prev_uniform && IsBlockUniformExpr(cond);
-      PrimExpr true_val = VisitExpr(op->args[1]);
-      PrimExpr false_val = VisitExpr(op->args[2]);
-      is_block_uniform_ = prev_uniform;
+      bool prev_uniform = expr_uniform_;
+      expr_uniform_ = prev_uniform && IsBlockUniformExpr(cond);
+      PrimExpr true_val = VisitGuarded(op->args[1], cond);
+      PrimExpr false_val = VisitGuarded(op->args[2], Not(cond));
+      expr_uniform_ = prev_uniform;
       if (cond.same_as(op->args[0]) && true_val.same_as(op->args[1]) &&
           false_val.same_as(op->args[2])) {
         return GetRef<PrimExpr>(op);
@@ -599,14 +679,39 @@ private:
       }
     }
 
+    // A query that provably stays inside its buffer has no side effects and
+    // cannot fault, so evaluating it speculatively (ahead of, and regardless
+    // of, its enclosing if_then_else/&&/|| conditions) is safe. Doing so keeps
+    // collective lowering available for e.g. `tx == 0 && T.any_of(frag)`.
+    // Otherwise the hoisted statements keep the enclosing guards.
+    std::vector<PrimExpr> saved_guards;
+    bool saved_expr_uniform = expr_uniform_;
+    bool speculate = !expr_guards_.empty() &&
+                     IsRegionProvablyInBounds(src_region, &analyzer);
+    if (speculate) {
+      saved_guards.swap(expr_guards_);
+      expr_uniform_ = true;
+    }
+    auto restore = [&]() {
+      if (speculate) {
+        expr_guards_.swap(saved_guards);
+        expr_uniform_ = saved_expr_uniform;
+      }
+    };
+
     std::string reason;
     if (CanUseCollectiveReduce(src_region, &reason)) {
-      return EmitCollectiveReduce(src_region, kind.value());
+      PrimExpr result = EmitCollectiveReduce(src_region, kind.value());
+      restore();
+      return result;
     }
 
     if (IsSharedBuffer(src_buf)) {
-      return EmitLogicalSerialScan(src_region, kind.value());
+      PrimExpr result = EmitLogicalSerialScan(src_region, kind.value());
+      restore();
+      return result;
     }
+    restore();
 
     const char *op_name =
         kind.value() == LogicalQueryKind::kAny ? "T.any_of" : "T.all_of";
@@ -617,13 +722,20 @@ private:
   }
 
   int64_t warp_size_{32};
+  // Statement-level convergence (IfThenElse/For/While ancestors).
   bool is_block_uniform_{true};
+  // Expression-level convergence (if_then_else/&&/|| ancestors).
+  bool expr_uniform_{true};
   bool in_while_condition_{false};
   int result_counter_{0};
   std::vector<IterVar> env_threads_;
   std::vector<Array<Buffer>> block_alloc_buffers_;
   std::vector<Stmt> pending_prefix_;
   std::vector<Stmt> pending_condition_prefix_;
+  // Conditions under which the expression being visited is evaluated.
+  std::vector<PrimExpr> expr_guards_;
+  // Enclosing expression-level Let bindings, outermost first.
+  std::vector<std::pair<Var, PrimExpr>> expr_lets_;
   std::unordered_map<Var, PrimExpr, ObjectPtrHash, ObjectPtrEqual>
       var_bindings_;
   VarSet non_uniform_vars_;
