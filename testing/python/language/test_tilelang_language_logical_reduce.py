@@ -371,7 +371,11 @@ def test_logical_reduce_backend_codegen(op, scope, backend):
         target = tvm.target.Target({"kind": "hip", "mcpu": "gfx942"})
         with target:
             source = lower(program, target=target).kernel_source
-    assert "BitOr" in source if op == "any" else "BitAnd" in source
+    if backend == "hip":
+        # HIP reduces logical kinds with wavefront votes (__any / __all).
+        assert ("tl::AnyOp" if op == "any" else "tl::AllOp") in source
+    else:
+        assert "BitOr" in source if op == "any" else "BitAnd" in source
     assert "!= " in source
 
 
