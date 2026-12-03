@@ -18,8 +18,6 @@ Usage::
     python benchmark/logical_query/bench_any_all.py --out results.json
 """
 
-from __future__ import annotations
-
 import argparse
 import itertools
 import json
