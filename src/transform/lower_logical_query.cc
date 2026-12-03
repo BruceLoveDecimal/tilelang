@@ -393,7 +393,21 @@ private:
          StringImm(reduce_type), IntImm(DataType::Int(32), -1), Bool(true)});
     EmitEvaluationStmt(Evaluate(reduce_call));
 
-    return BufferLoad(out_frag, {Integer(0)});
+    // Hand the result to the consumer through a per-thread scalar rather than
+    // reading the fragment directly. In a T.Pipelined loop the consumer (e.g.
+    // an `if` around a GEMM) may land in a later stage than the query; the
+    // pipeline then multi-versions every buffer read across stages. Versioning
+    // a local scalar is plain indexing, whereas a versioned fragment would turn
+    // the reduce output into a sub-region, which ReduceOp rejects.
+    Buffer result = decl_buffer({Integer(1)}, DataType::Bool(),
+                                "logical_" + reduce_type + "_result_" + suffix,
+                                "local");
+    RegisterAllocatedBuffer(result);
+    uniform_buffers_.insert(result);
+    EmitEvaluationStmt(
+        BufferStore(result, BufferLoad(out_frag, {Integer(0)}), {Integer(0)}));
+
+    return BufferLoad(result, {Integer(0)});
   }
 
   PrimExpr EmitLogicalSerialScan(const BufferRegion &src_region,
